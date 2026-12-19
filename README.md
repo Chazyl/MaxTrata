@@ -127,6 +127,16 @@ Against stock Strata defaults, MaxTrata is **2.4× / 3.1× / 3.5×** faster.
 - Longer-context measurements and per-phase profiling are kept in the
   development notes; this public tree contains the engine, tooling and tests.
 
+## Releases
+
+Pushing a tag matching `v0.1*` (for example `v0.1.0`) runs the **Maxwell
+release** GitHub Actions workflow: it builds `strata-inkling` for Linux x86-64
+and sm_52 in CUDA 12.8, packages
+`MaxTrata-<version>-linux-x86_64-sm52.tar.gz` with a SHA-256 checksum, uploads
+it as a workflow artifact, and creates the GitHub release. The workflow can
+also be run manually from the Actions tab; manual builds are named
+`0.1.0-dev-<short-sha>`.
+
 ## Quick start
 
 Requirements: Linux x86-64, CUDA 12.8/12.9 (CUDA 13 cannot compile Maxwell),
