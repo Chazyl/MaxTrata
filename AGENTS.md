@@ -1,5 +1,9 @@
 # AGENTS.md
 
+> **Deploying MaxTrata on Maxwell sm_52?** Read
+> [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) first: release download, GPU selection,
+> and the maximum-throughput environment settings.
+
 Version 0.2.23, engine 0.1.70. The public model families are
 Qwen3.8-Flash-Next and Qwen3.6-35B-A3B. Read **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and
 source-backed claims. Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.

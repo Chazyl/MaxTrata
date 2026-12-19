@@ -137,6 +137,10 @@ it as a workflow artifact, and creates the GitHub release. The workflow can
 also be run manually from the Actions tab; manual builds are named
 `0.1.0-dev-<short-sha>`.
 
+> **Agent deployment and tuning:** see
+> [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) for release download, GPU selection and
+> maximum sm_52 throughput settings.
+
 ## Quick start
 
 Requirements: Linux x86-64, CUDA 12.8/12.9 (CUDA 13 cannot compile Maxwell),
