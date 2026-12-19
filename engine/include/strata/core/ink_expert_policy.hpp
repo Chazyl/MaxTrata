@@ -24,6 +24,18 @@ struct InkExpertPolicyCfg {
     float usage_floor = 2.0f;
     int swaps_cap = 96;
     float pin_frac = 0.25f;     // share of the starting order that is pinned (used by InkExpertPolicy::pin_count)
+#if defined(STRATA_INK_MAXWELL)
+    // Maxwell (sm_52) rigs: recalibrated defaults (measured on 2x M2000, 17.4 tok/s).
+    float claim_threshold = 1.5f;   // uses before a cold expert is eligible for promotion (replaces bare usage_floor)
+    int claim_budget = 8;           // total placements per window (rounds since last window reset), per class
+    int resident_window_tokens = 8; // window length in rounds
+    float clearly_hotter_margin = 1.0f; // usage(in) must exceed usage(victim) + this margin
+#else
+    float claim_threshold = 2.0f;
+    int claim_budget = 4;
+    int resident_window_tokens = 4;
+    float clearly_hotter_margin = 1.5f;
+#endif
 };
 
 // swap cap for a card that holds `resident` of `total` experts (low_vram_rules.hpp: tiny caches move little per round)
@@ -49,6 +61,9 @@ public:
         cfg_ = cfg;
         n_keys_ = n_keys;
         use_.assign((size_t)n_keys, 0.0f);
+        life_.assign((size_t)n_keys, 0.0f);
+        window_rounds_ = 0;
+        window_claims_ = 0;
         state_.assign((size_t)n_keys, kOut);
         slot_of_.assign((size_t)n_keys, -1);
         owner_ = slot_owner;
@@ -81,39 +96,60 @@ public:
     float usage(int key) const { return (key >= 0 && key < n_keys_) ? use_[(size_t)key] : 0.0f; }
 
     void add_use(int key, float w = 1.0f) {
-        if (key >= 0 && key < n_keys_) use_[(size_t)key] += w;
+        if (key >= 0 && key < n_keys_) { use_[(size_t)key] += w; life_[(size_t)key] += w; }
     }
     // Add a whole count array (e.g. the counters copied back from the card).
     void add_counts(const float* c, int n) {
-        for (int i = 0; i < n && i < n_keys_; ++i) use_[(size_t)i] += c[i];
+        for (int i = 0; i < n && i < n_keys_; ++i) { use_[(size_t)i] += c[i]; life_[(size_t)i] += c[i]; }
     }
 
     // One round: plan the swaps and decay the usage. The picture of what is resident is updated at once.
+    // Redesigned (Basalt #1298): fixed-home pinning of the top decile of lifetime usage, a claim_threshold
+    // before promotion, a per-window claim budget, victim halving (margin halves over a victim whose usage is
+    // below half the incoming usage), and a clearly-hotter promotion margin.
     std::vector<Swap> round() {
+        // fixed homes: resident experts in the top decile of lifetime usage are pinned in place, never swapped out
+        if (n_keys_ > 0) {
+            std::vector<int> homes;
+            for (int k = 0; k < n_keys_; ++k)
+                if (state_[(size_t)k] == kSlot) homes.push_back(k);
+            std::stable_sort(homes.begin(), homes.end(), [&](int a, int b) { return life_[(size_t)a] > life_[(size_t)b]; });
+            const int n_homes = std::max(1, n_keys_ / 10);
+            for (int i = 0; i < (int)homes.size() && i < n_homes; ++i) state_[(size_t)homes[i]] = kPinned;
+        }
+        if (++window_rounds_ >= cfg_.resident_window_tokens) { window_rounds_ = 0; window_claims_ = 0; }
         std::vector<Swap> out;
         const int cap = ink_policy_swaps_cap(n_resident(), n_keys_, cfg_.swaps_cap);
         if (cap > 0 && !owner_.empty()) {
             std::vector<int> cand;
             for (int k = 0; k < n_keys_; ++k)
-                if (state_[(size_t)k] == kOut && use_[(size_t)k] >= cfg_.usage_floor) cand.push_back(k);
+                if (state_[(size_t)k] == kOut && use_[(size_t)k] >= cfg_.claim_threshold) cand.push_back(k);
             std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_[(size_t)a] > use_[(size_t)b]; });
-            // coldest movable slots first (empty slots count as usage -1: they take anything)
-            std::vector<int> slots((size_t)owner_.size());
-            for (int s = 0; s < (int)slots.size(); ++s) slots[(size_t)s] = s;
+            // coldest movable slots first (empty slots count as usage -1: they take anything); fixed homes excluded
+            std::vector<int> slots;
+            for (int s = 0; s < (int)owner_.size(); ++s) {
+                const int v = owner_[(size_t)s];
+                if (v < 0 || state_[(size_t)v] == kSlot) slots.push_back(s);
+            }
             auto slot_use = [&](int s) { const int k = owner_[(size_t)s]; return k < 0 ? -1.0f : use_[(size_t)k]; };
             std::stable_sort(slots.begin(), slots.end(), [&](int a, int b) { return slot_use(a) < slot_use(b); });
             size_t si = 0;
             for (int c : cand) {
-                if ((int)out.size() >= cap || si >= slots.size()) break;
+                if ((int)out.size() >= cap || window_claims_ >= cfg_.claim_budget || si >= slots.size()) break;
                 const int s = slots[si];
                 const int v = owner_[(size_t)s];
-                if (v >= 0 && !(use_[(size_t)c] > use_[(size_t)v] + cfg_.min_gain)) break;   // sorted: nothing further can win either
+                if (v >= 0) {
+                    float margin = cfg_.clearly_hotter_margin;
+                    if (use_[(size_t)v] < use_[(size_t)c] * 0.5f) margin *= 0.5f;   // halved victim
+                    if (!(use_[(size_t)c] > use_[(size_t)v] + margin)) continue;
+                }
                 out.push_back({c, v, s});
                 if (v >= 0) { state_[(size_t)v] = kOut; slot_of_[(size_t)v] = -1; }
                 state_[(size_t)c] = kSlot;
                 slot_of_[(size_t)c] = s;
                 owner_[(size_t)s] = c;
                 ++si;
+                ++window_claims_;
             }
         }
         for (auto& u : use_) u *= cfg_.decay;
@@ -126,6 +162,9 @@ private:
     int n_keys_ = 0;
     int n_pinned_ = 0;
     std::vector<float> use_;
+    std::vector<float> life_;
+    int window_rounds_ = 0;
+    int window_claims_ = 0;
     std::vector<uint8_t> state_;
     std::vector<int> slot_of_;
     std::vector<int> owner_;

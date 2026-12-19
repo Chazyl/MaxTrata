@@ -625,13 +625,56 @@ def ssd_mode_flags(build: str, vram_gib: float | None, ram_gib: float, unified: 
     }
 
 
+MAXWELL_ARCHS = (50, 52)
+
+
+def gpu_arch_number(gpu: dict | None) -> int | None:
+    """Compute capability x 10 from a GPU dict's arch/compute_cap/cc (sm_52, "52", "5.2" -> 52); None when unknown."""
+    if not isinstance(gpu, dict):
+        return None
+    for key in ("arch", "compute_cap", "cc"):
+        raw = gpu.get(key)
+        if raw is None or isinstance(raw, bool):
+            continue
+        text = str(raw).strip().lower()
+        if text.startswith("sm_"):
+            text = text[3:]
+        elif text.startswith("sm"):
+            text = text[2:]
+        if "." in text:
+            major, _, minor = text.partition(".")
+            if major.isdigit() and minor.isdigit():
+                return int(major) * 10 + int(minor)
+            continue
+        if text.isdigit():
+            return int(text) * 10 if len(text) == 1 else int(text)
+    return None
+
+
+def is_maxwell_gpu(gpu: dict | None) -> bool:
+    return gpu_arch_number(gpu) in MAXWELL_ARCHS
+
+
+def all_maxwell(gpus: list[dict] | None) -> bool:
+    cards = list(gpus or [])
+    return bool(cards) and all(isinstance(g, dict) and is_maxwell_gpu(g) for g in cards)
+
+
+def plan_multi_gpu(gpus: list[dict] | None, *, windows: bool = False, **kwargs) -> dict:
+    """Hardware-aware multi-GPU plan for 1..4 discrete CUDA cards (see strata_control.gpu_plan).
+    The engine probes the full descriptor set at start; this mirror drives setup/serve flags and explains the choice."""
+    from strata_control import gpu_plan
+    return gpu_plan.plan_gpus(gpus, windows=windows, **kwargs)
+
+
 def multi_gpu_flags(gpus: list[dict], *, windows: bool = False) -> list[str]:
-    """Automatic multi-GPU flags for 2..4 discrete CUDA GPUs: uses --layer-split auto across 2..4 GPUs
-    so both experts AND global/SWA KV span the full combined VRAM without duplicating trunk/KV (#6592, #6631)."""
+    """Automatic multi-GPU flags for 1..4 discrete CUDA GPUs: same-CC EP-capable cards let the engine
+    select expert-parallel across all selected GPUs (hardware-aware weights/placement) or fall back to
+    layer-split when VRAM does not fit; other/mixed cards keep --layer-split auto (#6592, #6631)."""
     n = min(4, len(gpus or []))
     if n < 2:
         return []
-    return ["--gpus", str(n), "--layer-split", "auto"]
+    return plan_multi_gpu(list(gpus)[:n], windows=windows)["flags"]
 
 
 def parallel_fits(build: str, vram_gib: float | None, ram_gib: float, unified: bool = False, ctx: int | None = None, parallel: int = 1,

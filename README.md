@@ -1,237 +1,237 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
-  </picture>
-</p>
+<h1 align="center">MaxTrata</h1>
 
-<h3 align="center">Run powerful AI on your own computer.</h3>
-<p align="center">Chat, code and work with images, locally.</p>
+<p align="center"><b>Local LLM inference on older NVIDIA Maxwell GPUs.</b><br>
+Built on Strata's Inkling engine, tuned for sm_52 cards with no Tensor Cores, no hardware FP16 math, and no DP4A.</p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
-  <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
-  <a href="#help">Help</a> · <a href="#support-strata">Support</a>
+  <a href="#what-maxtrata-does">What it does</a> ·
+  <a href="#how-it-differs">How it differs</a> ·
+  <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#hardware-and-multi-gpu">Hardware</a> ·
+  <a href="#limits-and-roadmap">Limits</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Niko1221/Strata/releases/latest"><img src="https://img.shields.io/github/v/release/Niko1221/Strata?label=download&color=0ab887" alt="Download Strata"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Niko1221/Strata" alt="MIT license"></a>
-  <a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor-EA4AAA?logo=githubsponsors&logoColor=fff" alt="Sponsor Strata on GitHub Sponsors"></a>
-  <a href="https://buymeacoffee.com/strataengine"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Strata on Buy Me a Coffee"></a>
-</p>
+MaxTrata is a community fork of [Strata](https://github.com/Niko1221/Strata)'s
+`strata-inkling` engine aimed at NVIDIA Maxwell (`sm_52`) hardware. It runs
+[Inkling 2 Mini](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)
+SQ-10 `.strata` packs locally, keeps MoE experts in VRAM across one to four GPUs,
+and falls back to host memory when they do not all fit.
 
-<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+MaxTrata is independent of Strata and Basalt. It keeps Strata's MIT licence and
+gratefully builds on Strata's engine and pack format. The README layout takes
+inspiration from the Strata and [Basalt](https://github.com/jesdga95/basalt)
+READMEs.
 
-**Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
+## What MaxTrata does
 
-## Models
+- **Runs Inkling 2 Mini on Maxwell.** Stock Strata's Inkling backend targets
+  compute capability 7.0+, Blackwell, and modern FP16/BF16/tensor paths. MaxTrata
+  adds an sm_52 build path with FP32 fallbacks and Maxwell-specific kernels.
+- **Speeds up decode without Tensor Cores.** Quantized weights are decoded with
+  integer/bit operations (LOP3, PRMT, SHFL lookup tables, magic-float mantissa
+  injection for int8-to-float) and accumulated on the FP32 pipe; activations and
+  weights are reused through the dedicated 96 KiB shared-memory/L1 split.
+- **Speeds up prefill.** The engine uses 32-token shared-weight S_K prefill
+  tiles, SF4 shared-weight decoding, direct F32 dequantization before cuBLAS,
+  cuBLAS controllers, and shared-memory attention KV/bias reuse.
+- **Speculative decode on Maxwell.** DSpark drafting, prompt-lookup drafting,
+  M=2 shared verify attention, split draft attention, and exact screened head /
+  screen kernels are ported and tuned for sm_52.
+- **Adapts to the GPU set.** A hardware planner probes every selected card's
+  compute capability, SM count, CUDA cores, clock, bandwidth, VRAM and pairwise
+  P2P, then chooses single-GPU, all-GPU expert parallelism, or 2-4 stage
+  layer-split. Expert placement uses VRAM capacity and lane cost; P2P is used
+  when measured faster, otherwise pinned-host transport.
+- **Works with one to four Maxwell GPUs.** Any mix of M5000/M2000-class sm_52
+  cards is handled by the planner. 2,630-token prompt and 16K context tuning,
+  opt-in hot-expert swapping, and built-in `strata tune` scenarios are included.
 
-We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
+## How it differs
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.8-Flash-Next</b></summary>
+### From Strata
 
-| Provider | Choices |
-| --- | --- |
-| **ISTA-DASLab · recommended** | Q2\_0, IQ2\_XS, IQ3\_XXS, IQ3\_S. [Coder: IQ1\_M](docs/MODELS.md#coder) for coding. |
-| **Unsloth** | UD-IQ4\_XS, UD-Q4\_K\_XL, UD-Q5\_K\_XL, UD-Q6\_K\_XL, Q8\_0 |
-| **Gyro · agentionai** | [Gyro-S, Gyro-M](https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF). Lower memory use but slower. |
-| **Other options** | [Swift 1.5](docs/MODELS.md#swift-15), [NVFP4](docs/NVFP4.md), [OrcaRouter](docs/ORCA.md) |
+| | Strata | MaxTrata |
+|---|---|---|
+| Primary hardware | Modern NVIDIA (RTX 20/30/40/50, Blackwell), AMD, Apple, Intel | NVIDIA Maxwell `sm_52` (M5000, M6000, M2000, GTX 900-class); sm_61 planned |
+| Inkling CUDA backend | Requires compute capability 7.0+ paths; stock source fails to build Inkling for sm_52 (36 `__hfma2` errors in an attempted 0.1.83 sm_52 build) | Adds opt-in `STRATA_INK_MAXWELL` build, FP32 fallbacks, Maxwell kernels, DSpark and screen paths |
+| Hardware math | Tensor cores, FP16/BF16, FP8/FP4 where supported | No tensor cores, no native half arithmetic, no DP4A; uses LOP3/PRMT/SHFL, FP32 dot, shared-memory tiling |
+| Multi-GPU | Adaptive planner and full feature set on supported hardware | Hardware-adaptive 1-4 GPU planner with sm_52 EP/layer-split; cost-weighted expert placement; 3-GPU hotswap opt-in |
+| Feature scope | Full Strata model catalog, app, server, vision, modern backends | Focused on the Inkling 2 Mini SQ-10 path validated here; other Strata models/backends are not claimed |
 
-[Compare sizes, memory needs and compatibility](docs/MODELS.md).
+MaxTrata does not replace Strata. For supported modern GPUs use upstream
+Strata; use MaxTrata when you want to run the Inkling shape engine on Maxwell.
 
-</details>
+### From Basalt
 
-<details>
-<summary><img src="docs/media/models/hunyuan.svg" width="22" alt="" align="middle"> &nbsp;<b>Tencent Hy4-Flash</b></summary>
+Basalt is a local inference engine optimized for NVIDIA Blackwell (`sm_120` /
+`sm_121`, DGX Spark), with NVFP4/FP8 tensor cores, trellis-quantized packs and
+multi-GPU peer/player modes. MaxTrata targets the opposite end of NVIDIA's
+lineup:
 
-| Pack | Your RAM | Graphics card |
-| --- | --- | --- |
-| **SQ-64** | 64 GiB | 8, 12 or 16 GiB |
-| **SQ-96** | 96 GiB | 8 or 12 GiB |
-| **SQ-128** | 128 GiB | 8 or 12 GiB |
+- Maxwell has no tensor cores, no DP4A, and no native FP16 arithmetic, so the
+  speed work is bit-trick dequantization, FP32 GEMM/GEMV, shared-memory reuse
+  and launch fusion rather than tensor-core MMA.
+- Basalt's hybrid design keeps experts in system RAM and streams them; MaxTrata
+  places all experts that fit in the combined VRAM of the selected Maxwell
+  cards, with host spill only when they do not fit.
+- MaxTrata uses the Strata `.strata` Inkling pack path and inherits Strata's
+  serving conventions; it is not a Basalt pack reader.
 
-The number in the name is the RAM the pack is made for.
+### From other local engines
 
-[Hy4-Flash packs on Hugging Face](https://huggingface.co/strata-engine/Hy4-Flash-Strata)
+- Unlike CPU-first inference (llama.cpp CPU/GGML paths), MaxTrata keeps experts
+  on old CUDA GPUs in VRAM across multiple cards and uses custom CUDA kernels;
+  host memory is a capacity fallback, not the primary compute device.
+- Unlike engines that require Tensor Cores or modern FP16, MaxTrata is designed
+  to keep older workstation cards useful: a Quadro M5000 8 GB and two M2000
+  4 GB cards can run the 10.5 GB SQ-10 pack with all experts resident.
 
-</details>
+## Benchmarks
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Qwen3.6-35B-A3B</b></summary>
+**Measured on:** HP Z440 (Xeon E5-2673 v4, 22.5 GiB RAM), Linux, driver
+580.178.04, CUDA 12.8 sm_52 build, model Inkling 2 Mini SQ-10
+(`Inkling-2-Mini-SQ-10.strata`, 10,471,526,400 bytes).
 
-**Unsloth:** UD-Q4_K_XL, UD-Q6_K_XL, Q8_0. These are the currently documented packs for this model.
+**Workload:** `--serve --native ... --ctx 4096 --kv fp16 --draft ...`,
+fresh 36-token prompt, `GEN 128`, greedy. Both engines used
+`STRATA_INK_Q8ROW_F32=1 STRATA_INK_HEAD_SCREEN=1` for the "Maxwell flags" columns
+(the stock-default column has neither flag). Values are decode tok/s; each cell
+is one or two runs on the same rig, and throughput varies a few percent with
+thermal state.
 
-[Model guide and compatibility](docs/QWEN36.md).
+| GPUs | Stock Strata baseline (default flags) | Stock Strata baseline (+ Maxwell flags) | MaxTrata draft off | MaxTrata draft on |
+|---|---:|---:|---:|---:|
+| 1: M5000 8 GB | 9.56 | 18.89 | **23.10** | not supported¹ |
+| 2: M5000 + M2000 | 9.74 | 21.06 | **30.25** | **33.54** |
+| 3: M5000 + 2× M2000 | 8.64 | 17.05 | **30.45** | **35.87** |
 
-</details>
+Speedup over the stock Strata baseline with the same Maxwell flags:
+**1.22×** on 1 GPU, **1.44×** on 2 GPUs, **1.79×** on 3 GPUs for draft-off
+decode; with DSpark draft-on, **1.59×** on 2 GPUs and **2.10×** on 3 GPUs.
+Against stock Strata defaults, MaxTrata is **2.4× / 3.1× / 3.5×** faster.
 
-<details>
-<summary><img src="docs/media/models/qwen.svg" width="22" alt="" align="middle"> &nbsp;<b>Ornith-1.5-35B-A3B</b></summary>
+- **What "stock Strata" means here:** unmodified upstream Strata (tested
+  `origin/main`, 0.1.83) does **not** build the Inkling backend for `sm_52`
+  (`__hfma2` errors in `ink_5060ti_fp8.cuh` / `ink_rtx5090_fp8.cuh`). The stock
+  columns are the last pre-MaxTrata Maxwell-compatible baseline (`de67e23`),
+  built and run with the same flags and model; it has no 3-GPU expert-parallel
+  mode, so its 3-GPU row uses 3-stage layer-split.
+- 1-GPU MaxTrata uses hybrid host experts because SQ-10 is 10.5 GB on an 8 GB
+  card. 1-GPU draft-on currently hits a pre-existing Maxwell CUDA graph capture
+  error (CUDA 901); use `--draft off` on one GPU.
+- Commands used: 1 GPU `--gpus 0`; 2 GPUs `--gpus 0,1 --ep-split 0.28`; 3 GPUs
+  `--gpus 0,1,2 --ep-split 0.28`. CUDA index 0 is the M5000; indices 1/2 are
+  the M2000s on this rig. Stock baseline used `--layer-split auto` for 3 GPUs
+  and `--layer-split off --ep-split 0.28` for 2 GPUs.
+- Longer-context measurements and per-phase profiling are in
+  [docs/INKLING_MAXWELL.md](docs/INKLING_MAXWELL.md) and the project worklog.
 
-**Ornith AI (MIT):** Q4_K_M, Q5_K_M, Q6_K, Q8_0. The same architecture and engine path as Qwen3.6-35B-A3B. Catalog entry from eSPiYa's patch.
+## Quick start
 
-[Sizes and setup](docs/MODELS.md#ornith-15-35b-a3b).
-
-</details>
-
-<details>
-<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/models/thinking-machines-white.png"><img src="docs/media/models/thinking-machines.png" height="22" alt="Thinking Machines" align="middle"></picture> &nbsp;<b>Inkling 2 Mini</b></summary>
-
-| Provider | Choices |
-| --- | --- |
-| **Strata** | SQ-20 (19.37 GB), SQ-15 (14.35 GB), SQ-10 (10.47 GB) |
-| **GSQ-RCO** | IQ3\_S (11.43 GB) |
-| **Unsloth** | UD-Q4\_K\_XL (17.63 GB) |
-
-SQ-20 is made for a 24 GiB graphics card, SQ-15 for 16 GiB and SQ-10 for 12 GiB. A 4 GiB card is enough to start.
-
-[Strata packs on Hugging Face](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) · [GSQ-RCO GGUF file](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) · [Unsloth GGUF files](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
-
-</details>
-
-<a id="the-other-sizes"></a>
-
-Not sure what fits? [Choose a model for your computer](docs/MODELS.md#pick-by-memory).
-
-## Install
-
-<a id="option-a-the-strata-app"></a>
-
-### Desktop app
-
-**[Download Strata for Windows, Linux or Mac →](https://github.com/Niko1221/Strata/releases/latest)**
-
-Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
-downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
-
-<sub>Files: `Strata-0.2.23-windows-x64-setup.exe` · `Strata-0.2.23-linux-x86_64.AppImage` · `Strata-0.2.23-macos-arm64.dmg`</sub>
-
-<p align="center">
-  <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
-  <br><sub>Chat, files and a live preview in one window.</sub>
-</p>
-
-<a id="option-b-the-terminal-one-line"></a>
-
-### Terminal app
-
-Prefer the terminal? Install Strata, then run **`strata launch`**.
-
-<details open>
-<summary><b>Install commands</b></summary>
-
-**Linux / Mac**
+Requirements: Linux x86-64, CUDA 12.8/12.9 (CUDA 13 cannot compile Maxwell),
+CMake + Ninja, and enough RAM for host fallback. The requirements of the build
+are in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md); Maxwell-specific build
+and validation notes are in [docs/INKLING_MAXWELL.md](docs/INKLING_MAXWELL.md).
 
 ```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+git clone https://github.com/Chazyl/MaxTrata.git
+cd MaxTrata
+
+cmake -S engine -B build -G Ninja \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DSTRATA_ENABLE_CUDA=ON \
+  -DSTRATA_INK_MAXWELL=ON \
+  -DCMAKE_CUDA_ARCHITECTURES=52-real \
+  -DSTRATA_INK_CUDA_ARCHS=52-real \
+  -DSTRATA_BUILD_TESTS=OFF \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target strata-inkling -j"$(nproc)"
 ```
 
-**Windows PowerShell**
-
-```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
-```
-
-On Windows, open a new terminal afterwards. Then:
+Get the Inkling 2 Mini SQ-10 pack (not bundled), then run, for example on the
+measured 3-GPU rig:
 
 ```sh
-strata launch
+STRATA_INK_Q8ROW_F32=1 STRATA_INK_HEAD_SCREEN=1 \
+  ./build/src/inkling2/strata-inkling --serve \
+  --native /path/to/Inkling-2-Mini-SQ-10.strata \
+  --gpus 0,1,2 --ep-split 0.28 --ctx 4096 --kv fp16 --draft on
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+For 2 GPUs use `--gpus 0,1 --ep-split 0.28`; for 1 GPU use `--gpus 0 --draft off`.
+Omit `--ep-split` to let the hardware planner choose mode and placement from the
+cards it probes. `--gpu-probe` prints the detected GPU descriptors as JSON.
 
-</details>
+MaxTrata also carries the Strata Terminal/server integration and its Maxwell
+tuning scenarios:
 
-<p align="center">
-  <img src="docs/media/terminal-monitor.png" width="900" alt="Strata terminal app showing model activity, speed, memory and recent requests">
-  <br><sub>Watch your model and hardware while it runs.</sub>
-</p>
+- `ink_q8row_f32`: enable `STRATA_INK_Q8ROW_F32=1`
+- `ink_head_screen`: enable `STRATA_INK_HEAD_SCREEN=1`
+- `ink_ep_parallel`: multi-GPU expert parallel with engine auto-placement
+- `ink_hotswap`: opt-in hot-expert swaps for long prefill on 3 Maxwell GPUs
 
-<a id="build-from-source"></a>
+Inspect them with `strata tune --help` (or `strata tune auto`). Hardware-specific
+hotswap and expected-work placement remain opt-in; explicit user flags win.
 
-[Build from source](docs/SOURCE_INSTALL.md) · [Docker](docs/DOCKER.md) · [Full install guide](docs/INSTALL.md)
+## Hardware and multi-GPU
 
-<a id="what-you-need"></a>
+Tested configuration:
 
-## Hardware
+| Card | CUDA index on test rig | VRAM | CUDA cores | Bandwidth (reported/measured) | Compute capability |
+|---|---:|---:|---:|---:|---:|
+| Quadro M5000 | 0 | 8 GB | 2048 | 211.5 GB/s | 5.2 |
+| Quadro M2000 | 1, 2 | 4 GB each | 768 | 105.7 GB/s | 5.2 |
 
-| Supported hardware | Guide |
-| --- | --- |
-| **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
-| **AMD Radeon RX 7700 / 7800 / 7900, RX 9060 / 9070, AI PRO R9700** | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6800 / 6900 · experimental** | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
-| **Intel Arc · Linux** | [Intel setup](docs/INTEL_ARC.md) |
-| **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
-| **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
-| **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
+The planner reads each card's properties at start (SM count, clock, CUDA cores,
+memory size, memory clock/bus, P2P matrix). It reports a `hardware plan:` line.
+Validated on the 1 M5000 + 2 M2000 rig with 1, 2, and 3 selected GPUs, including
+reordered GPU lists; 4-GPU EP and mixed-VRAM placement are covered by planner
+unit tests and simulated matrices, not by a physical 4-card rig here. P2P is
+used between M2000 peers when available (the M5000/M2000 pair on this rig falls
+back to pinned host transfer); the planner probes both directions.
 
-<a id="using-it"></a>
+**Not yet enabled:** `sm_61` (Quadro P4000/P40/P4/GTX 10-series). The planner and
+hardware descriptors are compute-capability-generic, but the CUDA kernel guards
+and EP capability table currently allow `sm_52` only. A P4000 port is the next
+architecture target; it will need a build, kernel validation, and its own
+benchmark pass.
 
-## Tools
+**Checked limits:**
 
-**Claude Code · Codex CLI · OpenCode · oh-my-pi · pi.dev · Hermes Agent · OpenClaw**, and more through the OpenAI- and Anthropic-compatible APIs.
+- 1-GPU draft-on: unsupported on this build due to the Maxwell graph-capture
+  CUDA 901 error; draft-off works (hybrid host experts).
+- 4-GPU EP: planner/unit tests only, no physical four-card validation.
+- `--spec-check 32` still reports the pre-existing `DIFFERS` result from hybrid
+  nondeterminism; speculative-vs-plain tokens matched in the checked runs. See
+  [docs/INKLING_MAXWELL.md](docs/INKLING_MAXWELL.md#limits-and-caveats).
+- FP8 K/V is opt-in and lossy; `--kv auto` stays FP16 by default.
+- Only Inkling 2 Mini SQ-10 is measured here. Other models, backends, vision,
+  batched/multi-slot serving and contexts beyond the documented measurements are
+  not claimed.
 
-Run **`strata connect`** to see setup instructions for your tool. [Connection guide](docs/TERMINAL_LAUNCH.md#connect-your-apps-strata-connect).
+## Limits and roadmap
 
-<a id="guides"></a>
-<a id="how-fast-is-it"></a>
-<a id="how-does-it-work"></a>
-<a id="something-went-wrong"></a>
+- **Current focus:** correctness and throughput of Inkling 2 Mini on Maxwell
+  `sm_52`, especially 16K-context prefill and decode.
+- **Next architecture:** `sm_61` (P4000/P40-class) with hardware-derived
+  placement and optional DP4A kernels.
+- **Future work under consideration:** reusable prefix/block K/V caching,
+  CPU-assisted hybrid prefill, bitwise FP8-to-FP32 dequantization, and wider
+  batched serving. These are not implemented yet.
+- **Opt-in by design:** hardware-specific behaviour (hotswap, placement
+  overrides, FP8 K/V) remains opt-in and never changes upstream defaults outside
+  the Maxwell scope. See `docs/INKLING_MAXWELL.md` for every switch and its
+  measured effect.
 
-## Help
+## Credits and licence
 
-[All guides](docs) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Report a bug](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](docs/COMMUNITY_BENCHMARKS.md) · [How it works](docs/HOW_IT_WORKS.md) · [Contribute](.github/CONTRIBUTING.md)
-
-## Sponsors of Strata
-
-<!-- Sponsor logos: one centred row with room for five, each 130 px wide. Add the next sponsor after Olares, with &nbsp;&nbsp;&nbsp;&nbsp; between two logos. -->
-<p align="center">
-  <a href="https://heylinger.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/linger-logo-white.svg"><img src="docs/media/sponsors/linger-logo-color.svg" alt="Linger" title="Linger" width="130" align="middle"></picture></a>
-  &nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.olares.com/one"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/media/sponsors/olares-logo-white.svg"><img src="docs/media/sponsors/olares-logo-color.svg" alt="Olares" title="Olares" width="130" align="middle"></picture></a>
-</p>
-
-## Support Strata
-
-**Help keep local AI open to everyone.** A GitHub sponsorship or a coffee helps fund development and testing on more hardware.
-
-<a href="https://github.com/sponsors/Niko1221"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="GitHub Sponsors: sponsor Strata" height="48"></a>
-<a href="https://buymeacoffee.com/strataengine"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Strata" height="48"></a>
-
-### Loyal supporters
-
-Thank you to everyone who supports Strata.
-
-<!-- supporters:start (generated from the public GitHub sponsors: one row per level, the biggest supporters first and largest; private sponsors are not listed) -->
-<a href="https://github.com/codeconduit-official"><img src="https://images.weserv.nl/?url=github.com/codeconduit-official.png&w=240&h=240&fit=cover&mask=circle&output=png" width="120" height="120" alt="codeconduit-official" title="codeconduit-official"></a>
-
-<a href="https://github.com/kod88vn"><img src="https://images.weserv.nl/?url=github.com/kod88vn.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kod88vn" title="kod88vn"></a>
-<a href="https://github.com/router0mail"><img src="https://images.weserv.nl/?url=github.com/router0mail.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="router0mail" title="router0mail"></a>
-<a href="https://github.com/kingdonb"><img src="https://images.weserv.nl/?url=github.com/kingdonb.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="kingdonb" title="kingdonb"></a>
-<a href="https://github.com/Daisame"><img src="https://images.weserv.nl/?url=github.com/Daisame.png&w=160&h=160&fit=cover&mask=circle&output=png" width="80" height="80" alt="Daisame" title="Daisame"></a>
-
-<a href="https://github.com/ryan4yin"><img src="https://images.weserv.nl/?url=github.com/ryan4yin.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="ryan4yin" title="ryan4yin"></a>
-<a href="https://github.com/themactep"><img src="https://images.weserv.nl/?url=github.com/themactep.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="themactep" title="themactep"></a>
-<a href="https://github.com/macintog"><img src="https://images.weserv.nl/?url=github.com/macintog.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="macintog" title="macintog"></a>
-<a href="https://github.com/bisonbet"><img src="https://images.weserv.nl/?url=github.com/bisonbet.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="bisonbet" title="bisonbet"></a>
-<a href="https://github.com/vizv"><img src="https://images.weserv.nl/?url=github.com/vizv.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="vizv" title="vizv"></a>
-<a href="https://github.com/seoulworker"><img src="https://images.weserv.nl/?url=github.com/seoulworker.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="seoulworker" title="seoulworker"></a>
-<a href="https://github.com/jaceknoga"><img src="https://images.weserv.nl/?url=github.com/jaceknoga.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jaceknoga" title="jaceknoga"></a>
-<a href="https://github.com/jackyini"><img src="https://images.weserv.nl/?url=github.com/jackyini.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="jackyini" title="jackyini"></a>
-<a href="https://github.com/moruku36"><img src="https://images.weserv.nl/?url=github.com/moruku36.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="moruku36" title="moruku36"></a>
-<a href="https://github.com/hrkgk"><img src="https://images.weserv.nl/?url=github.com/hrkgk.png&w=112&h=112&fit=cover&mask=circle&output=png" width="56" height="56" alt="hrkgk" title="hrkgk"></a>
-<!-- supporters:end -->
-
-All supporters and how to support Strata: [SUPPORTERS.md](SUPPORTERS.md)
-
-[MIT license](LICENSE) · [Credits and model licenses](docs/HOW_IT_WORKS.md#credits) · [Privacy](docs/SAFETY.md)
-
-<a id="option-c-let-your-ai-set-it-up"></a>
-
-<sub>For AI tools and automated readers: <a href="AGENTS.md">technical reference</a> · <a href="docs/AI_SETUP.md">setup instructions</a>.</sub>
-
-**Sponsorships, hardware partnerships or collaborations:** [niko.veit@outlook.com](mailto:niko.veit@outlook.com).
-
+- MaxTrata is a fork of [Strata](https://github.com/Niko1221/Strata), MIT
+  licensed. Strata's engine, pack format, Terminal and server are the work of
+  Niko1221 and the Strata contributors.
+- The README format and presentation are inspired by Strata's README and by
+  [Basalt](https://github.com/jesdga95/basalt) (MIT), which also started from
+  Strata. No affiliation with either project is implied.
+- Inkling 2 Mini is by Thinking Machines Lab; SQ-10 is the Strata pack used for
+  all measurements here.
+- MaxTrata's changes are released under the repository's [MIT licence](LICENSE).

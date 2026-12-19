@@ -12,6 +12,7 @@
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.70 LANGUAGES CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_maxwell.cmake)    # fork-only STRATA_INK_MAXWELL (sm_52) predicates and normalization
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml.cmake)          # which ggml: the vendored third_party/strata-ggml, or -DSTRATA_GGML_DIR
@@ -103,6 +104,9 @@ if(STRATA_HIP_GFX906)
   set(STRATA_ENABLE_CUDA ON CACHE BOOL "" FORCE)
 endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
+# Fork-only, opt-in: build the Inkling CUDA backend for Maxwell sm_52 (Linux x86-64, CUDA 12.8/12.9 only).
+# OFF leaves the upstream build path byte-identical; ON normalizes both architecture controls to 52-real.
+option(STRATA_INK_MAXWELL "Build the Inkling CUDA backend for Maxwell sm_52" OFF)
 # llama.cpp's MMQ prompt kernels are no longer in the tree (0.2.16): every CUDA and HIP build compiles Strata's own prompt kernels (strata_pf_own)
 # and the FP16 path.  MMQ comparison builds come from the v0.2.15 tag.
 # The community-made AMD changes (include/strata/core/amd_community.hpp): on by default.  This option is the build half of the one
@@ -231,6 +235,8 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME session_save_reclaim_test COMMAND session_save_reclaim_test)
 endif()
 
+# Validate/normalize the opt-in Maxwell request before the toolchain enables CUDA.
+strata_maxwell_validate_and_normalize()
 if(STRATA_HIP_GFX906)
   strata_hip_gfx906_toolchain()
 elseif(STRATA_ENABLE_CUDA)
@@ -339,6 +345,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(ink_draft_rule_test tests/core/ink_draft_rule_test.cpp)
   target_include_directories(ink_draft_rule_test PRIVATE include)
   add_test(NAME ink_draft_rule_test COMMAND ink_draft_rule_test)
+  add_executable(ink_cold_lane_test tests/core/ink_cold_lane_test.cpp)
+  target_include_directories(ink_cold_lane_test PRIVATE include)
+  add_test(NAME ink_cold_lane_test COMMAND ink_cold_lane_test)
   add_executable(mapped_pages_test tests/core/mapped_pages_test.cpp)
   target_include_directories(mapped_pages_test PRIVATE include)
   add_test(NAME mapped_pages_test COMMAND mapped_pages_test)

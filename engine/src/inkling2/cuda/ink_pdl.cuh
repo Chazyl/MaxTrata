@@ -118,6 +118,12 @@ inline void add_named(const char* name, void (*k)(A...)) {
 }
 
 inline void register_all();   // defined in ink_pdl_kernels.cuh, after every kernel is declared
+#if defined(STRATA_INK_MAXWELL)
+// Maxwell (sm_52) ships no PDL kernels: PDL needs sm_90+, and device_ok() already
+// refuses below sm_90, so instantiate() never reaches this. The no-op keeps the
+// shared instantiate() linkable when ink_pdl_kernels.cuh is not included.
+inline void register_all() {}
+#endif
 
 #ifdef INK_PDL_API
 /// The loaded code of the kernel is for sm_90 or above (so INK_PDL_WAIT() is in it).

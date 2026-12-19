@@ -50,7 +50,11 @@ struct InkMoeTables {
 namespace sm120 {
 
 /// True when binary includes sm_120a / sm_121a mxf4nvf4 / mxf8f6f4 kernels and active GPU is sm_120 / sm_121.
+#if defined(STRATA_INK_MAXWELL)
+inline bool available() { return false; }
+#else
 bool available();
+#endif
 
 /// -1 = follow STRATA_INK_SM120_PFQ (default: on), 0 = the shipped TR=128 SF4 expert kernels, 1 = the K256 kernels (test hook for the teacher-forced KL harness; not an end-user switch).
 int& pfq_override();

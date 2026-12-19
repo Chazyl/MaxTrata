@@ -870,7 +870,23 @@ def split_args(argv: list[str]) -> list[str]:
     return [str(a) for a in argv]
 
 
-def detect_family(args: list[str]) -> str:
+def detect_family(args: list[str], cfg: dict[str, Any] | None = None) -> str:
+    cfg = cfg or {}
+    arch = str(cfg.get("arch") or "").strip().lower()
+    if arch == "inkling2_loop":
+        return "inkling-2-mini"
+    for key in ("exe", "model", "model_name", "name"):
+        if "inkling" in str(cfg.get(key) or "").lower():
+            return "inkling-2-mini"
+    inkling_tags = ("inkling-2-mini", "sq-10", "sq-15", "sq-20")
+    for i, a in enumerate(args):
+        text = str(a).replace("\\", "/").lower()
+        if "inkling" in text:
+            return "inkling-2-mini"
+        if a in ("--native", "--model") and i + 1 < len(args):
+            low = str(args[i + 1]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if any(tag in low for tag in inkling_tags):
+                return "inkling-2-mini"
     for i, a in enumerate(args):
         if a == "--mtp" and i + 1 < len(args):
             return "qwen36" if str(args[i + 1]).isdigit() else "flash-next"
@@ -910,10 +926,14 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     used = [g for g in cards if not wanted or g.get("index") in wanted] or cards
     ctx_tokens = 32768
     for i, a in enumerate(args):
-        if a == "--max-context" and i + 1 < len(args) and str(args[i + 1]).isdigit():
+        if a in ("--max-context", "--ctx") and i + 1 < len(args) and str(args[i + 1]).isdigit():
             ctx_tokens = int(args[i + 1])
     mem = system.get("memory") or {}
     cpu = system.get("cpu") or {}
+    nvidia_used = [g for g in used if str(g.get("vendor") or "").lower() == "nvidia"
+                   or (not g.get("vendor") and "compute_cap" in g)]
+    caps = tuple(cc for g in nvidia_used if (cc := tune_machine._compute_cap(g.get("compute_cap"))) is not None)
+    maxwell = bool(nvidia_used) and len(caps) == len(nvidia_used) and all(cc in (50, 52) for cc in caps)
     backend = engine_backend or ("cuda" if any(g.get("vendor") == "nvidia" for g in cards) else
                                  "hip" if any(g.get("vendor") == "amd" for g in cards) else "cpu")
     arch = None
@@ -924,8 +944,9 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
         except Exception:  # noqa: BLE001
             arch = None
     return tune_knobs.Context(
-        backend=backend, family=family or detect_family(args), gpu_count=max(1, len(used)),
+        backend=backend, family=family or detect_family(args, cfg), gpu_count=max(1, len(used)),
         vram_mib=min((g["vram_total_mib"] for g in used if g.get("vram_total_mib")), default=0),
+        maxwell=maxwell, compute_caps=caps,
         ram_gib=int((mem.get("total_mib") or 0) // 1024), model_gib=model_gib_of(args),
         hybrid_cpu=bool(cpu.get("hybrid")), logical_threads=int(cpu.get("logical") or 0), arch=arch,
         context_tokens=ctx_tokens, goal=opts.goal, use=opts.use, allow_placement=opts.allow_placement,

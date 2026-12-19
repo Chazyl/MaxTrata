@@ -7,7 +7,7 @@ enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 
 # Default portable CUDA architectures: pass -DSTRATA_INK_CUDA_ARCHS="120" or "native" for single-GPU builds
-if(NOT DEFINED STRATA_INK_CUDA_ARCHS OR "${STRATA_INK_CUDA_ARCHS}" STREQUAL "")
+if((NOT DEFINED STRATA_INK_CUDA_ARCHS OR "${STRATA_INK_CUDA_ARCHS}" STREQUAL "") AND NOT STRATA_INK_MAXWELL)
   if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
     set(STRATA_INK_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
   else()
@@ -38,6 +38,9 @@ set(_ink_cuda_inc
 )
 
 # 1. Separate sm_120a / sm_121a Blackwell Tensor Core translation unit
+# Omitted on the opt-in Maxwell build: ink_moe_fp4_sm120.cu is Blackwell-only and
+# retargeting it to sm_52 would be a false Maxwell implementation.
+if(NOT STRATA_INK_MAXWELL)
 add_library(strata_inkling_cuda_sm120 STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ink_moe_fp4_sm120.cu"
 )
@@ -52,6 +55,7 @@ set_target_properties(strata_inkling_cuda_sm120 PROPERTIES
 target_compile_options(strata_inkling_cuda_sm120 PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
 )
+endif()
 
 # 2. Portable InkCudaBackend plugin implementing ink2::InkBackend (make_cuda_backend)
 # PERF-STEP: the runner TU also gets the arch-specific sm_120a / sm_121a SASS next to the plain one (the plain sm_120 / PTX stay for every other card). On sm_120a
@@ -80,9 +84,14 @@ set_target_properties(strata_inkling_cuda PROPERTIES
 target_compile_options(strata_inkling_cuda PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
 )
+if(STRATA_INK_MAXWELL)
+  target_compile_definitions(strata_inkling_cuda PRIVATE STRATA_INK_MAXWELL=1)
+endif()
 if(WIN32)
   target_compile_definitions(strata_inkling_cuda PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
-  target_compile_definitions(strata_inkling_cuda_sm120 PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  if(TARGET strata_inkling_cuda_sm120)
+    target_compile_definitions(strata_inkling_cuda_sm120 PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
   if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND STRATA_ISA_FLOOR STREQUAL "avx")
     target_compile_options(strata_inkling_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/arch:AVX>)
   endif()
@@ -97,19 +106,25 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
 endif()
 
 target_link_libraries(strata_inkling_cuda PUBLIC
-  strata_inkling_cuda_sm120
+  strata_inkling_core   # the host_avx2/host_avx512 row kernels live in core; declare the dependency so the static link orders core after cuda
   strata_quant
   CUDA::cudart
   CUDA::cublas
   ${CMAKE_DL_LIBS}   # dlopen / dlsym in the FP8 engines (glibc < 2.34 keeps them in libdl)
 )
+if(TARGET strata_inkling_cuda_sm120)
+  target_link_libraries(strata_inkling_cuda PUBLIC strata_inkling_cuda_sm120)
+endif()
 
 target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_CUDA=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_cuda)
 
-# The GPU picture reader against the CPU reference on real pictures (error, time, memory); not part of the release build
+# The GPU picture reader against the CPU reference on real pictures (error, time, memory); not part of the release build.
+# Omitted on the opt-in Maxwell build with the rest of the vision-check target graph.
+if(NOT STRATA_INK_MAXWELL)
 add_executable(strata-inkling-vit-check EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/ink_vit_check.cu")
 target_include_directories(strata-inkling-vit-check PRIVATE ${_ink_cuda_inc})
 set_target_properties(strata-inkling-vit-check PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${STRATA_INK_CUDA_ARCHS}" CUDA_RUNTIME_LIBRARY Shared)
 target_compile_options(strata-inkling-vit-check PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
 target_link_libraries(strata-inkling-vit-check PRIVATE strata_inkling_core CUDA::cudart CUDA::cublas)
+endif()

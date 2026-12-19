@@ -12,7 +12,9 @@
 //   - Also ingests ONLY the accepted path's [5, 23, 41, 48] taps into DSpark's context KV cache!
 #pragma once
 
+#if !defined(STRATA_INK_MAXWELL)
 #include "ink_dspark.cuh"
+#endif
 #include "ink_runner.cuh"
 
 #include <algorithm>
@@ -119,6 +121,7 @@ struct InkSpecStats {
     long hist[17] = {};
 };
 
+#if !defined(STRATA_INK_MAXWELL)
 // Build linear Block-K chain tree (M = 1 + n_draft <= 8)
 inline InkTreeSpec make_chain_tree(int32_t anchor, const int32_t* draft, int n_draft) {
     InkTreeSpec tr{};
@@ -368,5 +371,6 @@ inline int ink_spec_step_beam_tree(
     if (n_emit < 17) st.hist[n_emit]++;
     return n_emit;
 }
+#endif  // !defined(STRATA_INK_MAXWELL)
 
 }  // namespace strata::ink

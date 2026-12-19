@@ -112,6 +112,19 @@ ARMS: tuple[Arm, ...] = (
         needs=("hybrid_experts",)),
     Arm("q36_hybrid_rows_256", "Larger hybrid row blocks", "placement", {"--hybrid-rows": 256}, families=("qwen36",),
         backends=("cuda", "hip"), classes=("D",), needs=("hybrid_experts",), deep_only=True),
+    # --- Maxwell (class M): Inkling-2-Mini measured switches; Q8ROW/HEAD are exact, placement arms need the user's tick ----
+    Arm("ink_q8row_f32", "Faster Q8_ROW math on Maxwell cards", "exact", {},
+        {"STRATA_INK_Q8ROW_F32": "1"}, families=("inkling-2-mini",), backends=("cuda",), classes=("M",),
+        needs=("maxwell",)),
+    Arm("ink_head_screen", "Screened head fast path (exact top-k)", "exact", {},
+        {"STRATA_INK_HEAD_SCREEN": "1"}, families=("inkling-2-mini",), backends=("cuda",), classes=("M",),
+        needs=("maxwell",)),
+    Arm("ink_ep_parallel", "Run experts across the graphics cards together (expert parallel)", "placement",
+        {"--layer-split": "off"}, families=("inkling-2-mini",), backends=("cuda",),
+        classes=("M",), needs=("maxwell", "multi_gpu")),
+    Arm("ink_hotswap", "Learn the hottest experts after the first prompt chunk", "placement", {},
+        {"STRATA_INK_HOTSWAP": "1"}, families=("inkling-2-mini",), backends=("cuda",), classes=("M",),
+        needs=("maxwell_ep3", "ctx_ge_16k"), metric="prompt"),
     # --- thorough only: measured as no effect (spec 4.2-4.4), tried last ------------------------------------------------------
     Arm("pin_by_need", "Pin memory only when needed", "exact", {}, {"STRATA_PIN_BY_NEED": "1"},
         backends=("cuda",), classes=("C",), needs=("one_gpu",), deep_only=True),
@@ -142,6 +155,7 @@ BOUNDS: dict[str, dict[str, Any]] = {
     "--spec-min-p": {"min": 0.3, "max": 0.7},
     "--mtp": {"choices": (1, 2, 3), "numeric_only": True},       # Qwen3.6; Flash-Next's --mtp is a path
     "--pcie-frac": {"min": 0.0, "max": 0.55},
+    "--ep-split": {"min": 0.1, "max": 0.9},
     "--adapt-every": {"min": 1, "max": 4},
     "--adapt-swaps": {"min": 80, "max": 160},
     "--adapt-decay": {"min": 0.7, "max": 0.97},
@@ -159,6 +173,7 @@ NEVER: tuple[dict[str, Any], ...] = (
     {"env": "STRATA_RDNA2_SGEMM", "value": "all", "when": ("gfx12",), "reason": "it makes long prompts five times slower"},
     {"env": "STRATA_SELECT_SIMT", "reason": "its gain is below the 3% margin"},
     {"env": "STRATA_HIP_WMMA", "reason": "it changes the numbers (a quality setting)"},
+    {"env": "STRATA_INK_EP_HARD", "reason": "the strict peer expert cap was slower at every tested split on Maxwell"},
     {"flag": "--pool-affinity", "when": ("hybrid_cpu",), "values": ("auto", "p-cores"),
      "reason": "it made answers 47% slower on a CPU with performance and efficiency cores"},
     {"flag": "--pool-workers", "test": "above_engine_default", "reason": "more helper threads than the engine chose made it 36% slower"},
@@ -185,6 +200,12 @@ ANSWER_OF_FLAG: dict[str, str] = {
     "--adapt-swaps": "placement", "--adapt-decay": "placement", "--adapt-min-gain": "placement",
     "--pcie-frac": "placement", "--spec": "placement", "--mtp": "placement", "--lookup-chain": "placement",
     "--kv": "quality", "--adapt-async": "nonrepeatable",
+    "--layer-split": "placement", "--ep-split": "placement",
+}
+
+#: Environment switches that change answers by themselves (any not listed is exact, e.g. STRATA_PIN_BY_NEED).
+ANSWER_OF_ENV: dict[str, str] = {
+    "STRATA_INK_HOTSWAP": "placement", "STRATA_INK_KV_FP8": "quality",
 }
 
 
@@ -195,9 +216,11 @@ class Context:
     """The machine and the choices a candidate plan is made for."""
 
     backend: str = "cuda"                 # cuda | hip | sycl | metal | cpu
-    family: str = "flash-next"            # flash-next | qwen36
+    family: str = "flash-next"            # flash-next | qwen36 | inkling-2-mini
     gpu_count: int = 1
     vram_mib: int = 0                     # the card the model runs on (smallest if several)
+    maxwell: bool = False                 # all used NVIDIA cards are Maxwell (compute capability 5.0/5.2)
+    compute_caps: tuple[int, ...] = ()    # used NVIDIA cards' compute capabilities (52 = 5.2)
     ram_gib: int = 0
     model_gib: float = 0.0
     hybrid_cpu: bool = False
@@ -213,12 +236,31 @@ class Context:
     base_args: list[str] = field(default_factory=list)
 
 
+def _is_maxwell(ctx: Context) -> bool:
+    if ctx.maxwell:
+        return True
+    return bool(ctx.compute_caps) and all(cc in (50, 52) for cc in ctx.compute_caps)
+
+
+def _layer_split_allows_ep(ctx: Context) -> bool:
+    """True when the base args do not force layer-split (absent, off, none or ep2)."""
+    value = _current(ctx.base_args, "--layer-split")
+    return value is None or str(value).strip().lower() in ("", "off", "none", "ep2")
+
+
 def condition_holds(name: str, ctx: Context) -> bool:
     f = ctx.facts
+    maxwell = _is_maxwell(ctx)
     return {
         "resident_ram": bool(f.get("resident_ram")) or "--resident-experts" in ctx.base_args,
         "one_gpu": ctx.gpu_count <= 1,
         "two_gpus": ctx.gpu_count == 2,
+        "multi_gpu": ctx.gpu_count >= 2,
+        "three_gpu": ctx.gpu_count >= 3,
+        "maxwell": maxwell,
+        "maxwell_ep": maxwell and ctx.gpu_count >= 2 and _layer_split_allows_ep(ctx),
+        "maxwell_ep3": maxwell and ctx.gpu_count == 3 and _layer_split_allows_ep(ctx),
+        "ctx_ge_16k": ctx.context_tokens >= 16384,
         "hybrid_cpu": ctx.hybrid_cpu,
         "hybrid_experts": bool(f.get("hybrid_experts")),
         "vram_ge_24g": ctx.vram_mib >= 24000,
@@ -239,6 +281,9 @@ def machine_classes(ctx: Context) -> list[str]:
     if ctx.family == "qwen36":
         classes.append("D" if ctx.facts.get("hybrid_experts") else "E")
         return classes
+    if ctx.family == "inkling-2-mini":
+        # Class M (Maxwell) is a hardware-generic class other model families can reuse later; N is everything else.
+        return ["M" if _is_maxwell(ctx) else "N"]
     if ctx.backend == "sycl":
         return ["G"]
     if condition_holds("resident_ram", ctx) or (ctx.ram_gib and ctx.model_gib and ctx.ram_gib - ctx.model_gib < 12):
@@ -358,7 +403,7 @@ def _flags_of(argv: Sequence[str]) -> set[str]:
 
 def answer_class(args: dict[str, Any], env: dict[str, str | None] | None = None,
                  base_args: dict[str, Any] | None = None) -> tuple[str, list[str]]:
-    """The worst answer class among the settings that differ from the base, and which flags cause it."""
+    """The worst answer class among the settings that differ from the base, and which flags/env cause it."""
     worst, fields = "exact", []
     base_args = base_args or {}
     for flag, value in args.items():
@@ -367,6 +412,14 @@ def answer_class(args: dict[str, Any], env: dict[str, str | None] | None = None,
         cls = ANSWER_OF_FLAG.get(flag)
         if cls:
             fields.append(flag)
+            if ANSWER_ORDER.index(cls) > ANSWER_ORDER.index(worst):
+                worst = cls
+    for name, value in (env or {}).items():
+        if value is None or base_args.get(name) == value:
+            continue
+        cls = ANSWER_OF_ENV.get(name)
+        if cls:
+            fields.append(name)
             if ANSWER_ORDER.index(cls) > ANSWER_ORDER.index(worst):
                 worst = cls
     return worst, fields

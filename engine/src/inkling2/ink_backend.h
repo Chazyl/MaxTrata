@@ -2,6 +2,7 @@
 // MIT License - Copyright (c) 2026 Strata contributors
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -35,6 +36,7 @@ struct BackendOpts {
     int gpus = 1;                // 1..4 (--gpus 2 / --gpus 0,1 / --layer-split auto)
     std::vector<int> gpu_ids;    // optional explicit GPU ordinals (--gpus 0,1 / --devices 0,1 / IK2_GPUS)
     double ep_split = 0.5;       // GPU 1 expert share in (0, 1) (--ep-split / IK2_EP_SPLIT)
+    bool ep_split_explicit = false; // true when --ep-split or IK2_EP_SPLIT was given (legacy/override semantics)
     std::string layer_split;     // "", "auto", or "K1,K2,..." (2..4 GPUs pipeline layer split, zero duplicated KV/experts!)
     int vram_reserve_mib = -1;   // >= 0 reserves N MiB free VRAM & activates hybrid offload (#6520)
     int cpu_threads = 0;         // > 0 activates CUDA-Graph mapped-memory doorbell NUMA CPU expert pool (#6520)
@@ -97,6 +99,14 @@ public:
     // Load Section 1 trunk + DSpark + 3x loop-weighted Section 4 experts into device/host memory
     virtual bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err) = 0;
 
+    // Startup device policy probe (--device-check): checks the exact compute capability and rejects the
+    // fast-mode environment without loading a model. Default: no backend offers it.
+    virtual bool device_policy_check(const BackendOpts& opts, std::string& err) {
+        (void)opts;
+        err = "device policy check requires the Maxwell CUDA backend";
+        return false;
+    }
+
     // Slot lifecycle (0 <= slot < opts.parallel)
     virtual bool alloc_slot(int slot, int max_ctx, KvDtype kv_dtype, std::string& err) = 0;
     virtual void free_slot(int slot) = 0;
@@ -148,6 +158,34 @@ public:
         float* logits_out,
         TapCapture* taps_out,
         std::string& err) = 0;
+
+    // Greedy verify-only step: same trunk and taps as forward_batch, but returns only the per-wanted-row argmax token id and a
+    // finite flag (same check as finite_logits: every 67th logit finite). Default runs forward_batch and argmaxes on the host.
+    virtual bool forward_batch_argmax(
+        const StepBatch& batch,
+        int32_t* ids_out,
+        int* finite_out,
+        TapCapture* taps_out,
+        std::string& err) {
+        const int rows = batch.count_logits();
+        if (rows <= 0) return true;
+        const int V = 200058;
+        std::vector<float> logits((size_t)rows * (size_t)V);
+        if (!forward_batch(batch, logits.data(), taps_out, err)) return false;
+        for (int r = 0; r < rows; ++r) {
+            const float* lg = logits.data() + (size_t)r * (size_t)V;
+            int32_t best = 0;
+            float mx = lg[0];
+            for (int i = 1; i < V; ++i) if (lg[i] > mx) { mx = lg[i]; best = i; }
+            ids_out[r] = best;
+            if (finite_out) {
+                int ok = 1;
+                for (int i = 0; i < V; i += 67) if (!std::isfinite(lg[i])) { ok = 0; break; }
+                finite_out[r] = ok;
+            }
+        }
+        return true;
+    }
 
     // The same step, but a row of logits is not copied to the host: the backend returns, per wanted row, the kInkCandidates best
     // token ids with their logits (larger logit first, the smaller id first on equal logits - the order the sampler uses) and a
@@ -294,6 +332,8 @@ std::unique_ptr<InkBackend> make_cuda_backend();
 bool ink_cuda_q8f_supported(int gpu_index);
 // true when the GPU can run a compact GGUF trunk (Q8_ROW attention and unembed, host embedding): compute capability 6.1 or newer
 bool ink_cuda_compact_trunk_supported(int gpu_index);
+// JSON hardware descriptor probe (--gpu-probe): per-GPU SM/core/clock/VRAM/bandwidth/P2P, no model needed.
+std::string ink_cuda_gpu_probe_json(const BackendOpts& opts, std::string& err);
 #endif
 #ifdef INKLING_ENABLE_EP_CUDA
 std::unique_ptr<InkBackend> make_ep_cuda_backend();

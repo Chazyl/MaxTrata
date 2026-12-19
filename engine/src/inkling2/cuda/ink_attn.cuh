@@ -30,6 +30,12 @@ enum class InkKvDtype : int {
     K8V4 = 3,
 };
 
+inline size_t ink_kv_bytes_per_visit_pos(InkKvDtype dt) noexcept {
+    if (dt == InkKvDtype::FP16) return (size_t)kInkKVDim * 4u;
+    if (dt == InkKvDtype::K8V4) return (size_t)kInkKVDim + ((size_t)kInkKVDim / 2u) + (size_t)(2 * kInkKVHeads * 4);
+    return (size_t)kInkKVDim * 2u + (size_t)(2 * kInkKVHeads * 4);  // FP8 or K8V8
+}
+
 // Per-visit KV cache descriptor passed by value to attention kernels (CUDA-Graph friendly!)
 // Supports zero-copy Host KV Offloading: global tokens [0..dev_cap-1] live in VRAM and [dev_cap..cap_pos-1]
 // live in mapped pinned host RAM (cudaHostAllocMapped + cudaHostGetDevicePointer) so lossless FP16 KV never OOMs!
@@ -79,12 +85,10 @@ __device__ __forceinline__ void ink_kv_load4(
         const float sv = (use_host ? kv.h_v_sc : kv.v_sc)[hbase];
         const uint32_t k4 = *(const uint32_t*)(pk + base);
         const uint32_t v4 = *(const uint32_t*)(pv + base);
-        const float2 kf0 = e4m3x2_to_f32x2((uint16_t)(k4 & 0xFFFFu));
-        const float2 kf1 = e4m3x2_to_f32x2((uint16_t)(k4 >> 16));
-        const float2 vf0 = e4m3x2_to_f32x2((uint16_t)(v4 & 0xFFFFu));
-        const float2 vf1 = e4m3x2_to_f32x2((uint16_t)(v4 >> 16));
-        kv4 = make_float4(kf0.x * sk, kf0.y * sk, kf1.x * sk, kf1.y * sk);
-        vv4 = make_float4(vf0.x * sv, vf0.y * sv, vf1.x * sv, vf1.y * sv);
+        const float4 kf = e4m3x4_to_f32x4(k4);
+        const float4 vf = e4m3x4_to_f32x4(v4);
+        kv4 = make_float4(kf.x * sk, kf.y * sk, kf.z * sk, kf.w * sk);
+        vv4 = make_float4(vf.x * sv, vf.y * sv, vf.z * sv, vf.w * sv);
     } else if (kv.kv_fmt == 2) {
         const uint8_t* pk = use_host ? kv.h_k_f8 : kv.k_f8;
         const uint8_t* pv = use_host ? kv.h_v_f8 : kv.v_f8;
@@ -110,6 +114,322 @@ __device__ __forceinline__ void ink_kv_load4(
         const int v2 = (int)((vp >> 8) & 0xFu) - 8;
         const int v3 = (int)((vp >> 12) & 0xFu) - 8;
         vv4 = make_float4((float)v0 * sv, (float)v1 * sv, (float)v2 * sv, (float)v3 * sv);
+    }
+}
+
+// Compile-time format + host-segment loader for the split-K decode loop: the format branch and
+// use_host test are hoisted out of the per-key loop, and HOST selects the mapped host tail directly.
+template <int FMT, bool HOST>
+__device__ __forceinline__ void ink_kv_load4_seg(
+    const InkKvVisitDesc& kv, int sl, int p_idx, int kh, int lane, float4& kv4, float4& vv4) {
+    const int stride = HOST ? kv.host_cap : (kv.host_cap > 0 ? kv.dev_cap : kv.cap_pos);
+    const int pos_l  = HOST ? (p_idx - kv.dev_cap) : p_idx;
+    const size_t hbase = ((size_t)sl * stride + pos_l) * kInkKVHeads + kh;
+    const size_t base  = hbase * kInkHeadDim + (size_t)lane * 4;
+    if constexpr (FMT == 0) {
+        const __half* pk = HOST ? kv.h_k_f16 : kv.k_f16;
+        const __half* pv = HOST ? kv.h_v_f16 : kv.v_f16;
+        const uint2 k2 = *(const uint2*)(pk + base);
+        const uint2 v2 = *(const uint2*)(pv + base);
+        const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k2.x));
+        const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k2.y));
+        const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&v2.x));
+        const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&v2.y));
+        kv4 = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+        vv4 = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+    } else if constexpr (FMT == 1) {
+        const uint8_t* pk = HOST ? kv.h_k_f8 : kv.k_f8;
+        const uint8_t* pv = HOST ? kv.h_v_f8 : kv.v_f8;
+        const float sk = (HOST ? kv.h_k_sc : kv.k_sc)[hbase];
+        const float sv = (HOST ? kv.h_v_sc : kv.v_sc)[hbase];
+        const uint32_t k4 = *(const uint32_t*)(pk + base);
+        const uint32_t v4 = *(const uint32_t*)(pv + base);
+        const float4 kf = e4m3x4_to_f32x4(k4);
+        const float4 vf = e4m3x4_to_f32x4(v4);
+        kv4 = make_float4(kf.x * sk, kf.y * sk, kf.z * sk, kf.w * sk);
+        vv4 = make_float4(vf.x * sv, vf.y * sv, vf.z * sv, vf.w * sv);
+    } else if constexpr (FMT == 2) {
+        const uint8_t* pk = HOST ? kv.h_k_f8 : kv.k_f8;
+        const uint8_t* pv = HOST ? kv.h_v_f8 : kv.v_f8;
+        const float sk = (HOST ? kv.h_k_sc : kv.k_sc)[hbase];
+        const float sv = (HOST ? kv.h_v_sc : kv.v_sc)[hbase];
+        const uint32_t k4 = *(const uint32_t*)(pk + base);
+        const uint32_t v4 = *(const uint32_t*)(pv + base);
+        kv4 = make_float4((float)(int8_t)(k4 & 0xFFu) * sk, (float)(int8_t)((k4 >> 8) & 0xFFu) * sk,
+                          (float)(int8_t)((k4 >> 16) & 0xFFu) * sk, (float)(int8_t)(k4 >> 24) * sk);
+        vv4 = make_float4((float)(int8_t)(v4 & 0xFFu) * sv, (float)(int8_t)((v4 >> 8) & 0xFFu) * sv,
+                          (float)(int8_t)((v4 >> 16) & 0xFFu) * sv, (float)(int8_t)(v4 >> 24) * sv);
+    } else {
+        const uint8_t* pk = HOST ? kv.h_k_f8 : kv.k_f8;
+        const uint8_t* pv = HOST ? kv.h_v_f8 : kv.v_f8;
+        const float sk = (HOST ? kv.h_k_sc : kv.k_sc)[hbase];
+        const float sv = (HOST ? kv.h_v_sc : kv.v_sc)[hbase];
+        const uint32_t k4 = *(const uint32_t*)(pk + base);
+        kv4 = make_float4((float)(int8_t)(k4 & 0xFFu) * sk, (float)(int8_t)((k4 >> 8) & 0xFFu) * sk,
+                          (float)(int8_t)((k4 >> 16) & 0xFFu) * sk, (float)(int8_t)(k4 >> 24) * sk);
+        const uint16_t vp = *(const uint16_t*)(pv + hbase * (kInkHeadDim / 2) + (size_t)lane * 2);
+        const int v0 = (int)(vp & 0xFu) - 8;
+        const int v1 = (int)((vp >> 4) & 0xFu) - 8;
+        const int v2 = (int)((vp >> 8) & 0xFu) - 8;
+        const int v3 = (int)((vp >> 12) & 0xFu) - 8;
+        vv4 = make_float4((float)v0 * sv, (float)v1 * sv, (float)v2 * sv, (float)v3 * sv);
+    }
+}
+
+template <int FMT, bool HOST>
+__device__ __forceinline__ bool ink_splitk_load_one(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int m,
+    const float* tree_k, const float* tree_v, const uint8_t* tree_anc, int tp0, int kp,
+    float4& kv4, float4& vv4) {
+    if (tree_k && kp >= tp0) {
+        const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + (kp - tp0)];
+        const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
+        kv4 = *(const float4*)(tree_k + tbase);
+        vv4 = *(const float4*)(tree_v + tbase);
+        return true;
+    }
+    if (!kv.is_swa && (kp < 0 || kp >= kv.cap_pos)) return false;
+    const int p_idx = kv.is_swa ? (kp % kv.cap_pos) : kp;
+    ink_kv_load4_seg<FMT, HOST>(kv, sl, p_idx, kh, lane, kv4, vv4);
+    return true;
+}
+
+template <int FMT, bool HOST, class Attend>
+__device__ __forceinline__ void ink_splitk_walk_range(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int m,
+    const float* tree_k, const float* tree_v, const uint8_t* tree_anc, int tp0,
+    int kp_beg, int kp_end, Attend& attend) {
+    for (int kp = kp_beg; kp < kp_end; kp += 4) {
+        float4 k0, v0;
+        if (ink_splitk_load_one<FMT, HOST>(kv, sl, kh, lane, m, tree_k, tree_v, tree_anc, tp0, kp, k0, v0))
+            attend(k0, v0, kp, false);
+    }
+}
+
+// Tight FP16 committed-KV walk: precomputed pointers, ring index instead of kp % cap_pos, and
+// segments split at dev_cap (host tail) and at dist = kInkRelExtent (rel bias hoisted to a constant).
+template <bool HOST, bool OLD, bool SWA, class Attend>
+__device__ __forceinline__ void ink_attn_walk_f16_seg(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int kp_beg, int kp_end, Attend& attend) {
+    if (kp_beg >= kp_end) return;
+    const int cap = kv.cap_pos;
+    const int stride = HOST ? kv.host_cap : (kv.host_cap > 0 ? kv.dev_cap : cap);
+    const int pos0 = HOST ? (kp_beg - kv.dev_cap) : (SWA ? (kp_beg % cap) : kp_beg);
+    const size_t off = (((size_t)sl * stride + (size_t)pos0) * kInkKVHeads + (size_t)kh) * kInkHeadDim + (size_t)lane * 4;
+    const __half* pk = (HOST ? kv.h_k_f16 : kv.k_f16) + off;
+    const __half* pv = (HOST ? kv.h_v_f16 : kv.v_f16) + off;
+    const ptrdiff_t step = (ptrdiff_t)(4 * kInkKVHeads * kInkHeadDim);
+    const ptrdiff_t wrap = (ptrdiff_t)((size_t)cap * kInkKVHeads * kInkHeadDim);
+    int pr = SWA ? pos0 : 0;
+    for (int kp = kp_beg; kp < kp_end; kp += 4) {
+        const uint2 k2 = *(const uint2*)(pk);
+        const uint2 v2 = *(const uint2*)(pv);
+        const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&k2.x));
+        const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&k2.y));
+        const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&v2.x));
+        const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&v2.y));
+        const float4 kv4 = make_float4(kf0.x, kf0.y, kf1.x, kf1.y);
+        const float4 vv4 = make_float4(vf0.x, vf0.y, vf1.x, vf1.y);
+        attend(kv4, vv4, kp, OLD);
+        pk += step;
+        pv += step;
+        if constexpr (SWA) {
+            pr += 4;
+            if (pr >= cap) { pr -= cap; pk -= wrap; pv -= wrap; }
+        }
+    }
+}
+
+template <class Attend>
+__device__ __forceinline__ void ink_attn_walk_f16_committed(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int kp0, int kp_end, int qp, Attend& attend) {
+    if (kp0 >= kp_end) return;
+    if (kv.is_swa) {
+        ink_attn_walk_f16_seg<false, false, true>(kv, sl, kh, lane, kp0, kp_end, attend);
+        return;
+    }
+    const int T = max(0, qp - kInkRelExtent + 1);
+    const int D = (kv.host_cap > 0) ? kv.dev_cap : 0x7fffffff;
+    int a = kp0, d = kp0;
+    if (T > kp0) {
+        const long long st = ((long long)T - kp0 + 3) / 4;
+        const long long k = (long long)kp0 + 4 * st;
+        a = (int)(k < (long long)kp_end ? k : (long long)kp_end);
+    }
+    if (D > kp0) {
+        const long long st = ((long long)D - kp0 + 3) / 4;
+        const long long k = (long long)kp0 + 4 * st;
+        d = (int)(k < (long long)kp_end ? k : (long long)kp_end);
+    }
+    const int b1 = a < d ? a : d;
+    const int b2 = a < d ? d : a;
+    auto seg = [&](int kb, int ke) {
+        if (kb >= ke) return;
+        const bool host = (kb >= D);
+        const bool old = (kb < T);
+        if (host) {
+            if (old) ink_attn_walk_f16_seg<true, true, false>(kv, sl, kh, lane, kb, ke, attend);
+            else     ink_attn_walk_f16_seg<true, false, false>(kv, sl, kh, lane, kb, ke, attend);
+        } else {
+            if (old) ink_attn_walk_f16_seg<false, true, false>(kv, sl, kh, lane, kb, ke, attend);
+            else     ink_attn_walk_f16_seg<false, false, false>(kv, sl, kh, lane, kb, ke, attend);
+        }
+    };
+    seg(kp0, b1);
+    seg(b1, b2);
+    seg(b2, kp_end);
+}
+
+// Tight FP8 committed-KV walk: same precomputed pointer / ring-index / segment hoisting as F16,
+// with the fast E4M3x4 conversion and per-position scale pointers advanced in step.
+template <bool HOST, bool OLD, bool SWA, class Attend>
+__device__ __forceinline__ void ink_attn_walk_f8_seg(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int kp_beg, int kp_end, Attend& attend) {
+    if (kp_beg >= kp_end) return;
+    const int cap = kv.cap_pos;
+    const int stride = HOST ? kv.host_cap : (kv.host_cap > 0 ? kv.dev_cap : cap);
+    const int pos0 = HOST ? (kp_beg - kv.dev_cap) : (SWA ? (kp_beg % cap) : kp_beg);
+    const size_t hbase = (((size_t)sl * stride + (size_t)pos0) * kInkKVHeads + (size_t)kh);
+    const size_t off = hbase * kInkHeadDim + (size_t)lane * 4;
+    const uint8_t* pk = (HOST ? kv.h_k_f8 : kv.k_f8) + off;
+    const uint8_t* pv = (HOST ? kv.h_v_f8 : kv.v_f8) + off;
+    const float* skp = (HOST ? kv.h_k_sc : kv.k_sc) + hbase;
+    const float* svp = (HOST ? kv.h_v_sc : kv.v_sc) + hbase;
+    const ptrdiff_t step = (ptrdiff_t)(4 * kInkKVHeads * kInkHeadDim);
+    const ptrdiff_t wrap = (ptrdiff_t)((size_t)cap * kInkKVHeads * kInkHeadDim);
+    const ptrdiff_t step_sc = (ptrdiff_t)(4 * kInkKVHeads);
+    const ptrdiff_t wrap_sc = (ptrdiff_t)((size_t)cap * kInkKVHeads);
+    int pr = SWA ? pos0 : 0;
+    for (int kp = kp_beg; kp < kp_end; kp += 4) {
+        const uint32_t k4 = *(const uint32_t*)(pk);
+        const uint32_t v4 = *(const uint32_t*)(pv);
+        const float sk = *skp;
+        const float sv = *svp;
+        const float4 kf = e4m3x4_to_f32x4(k4);
+        const float4 vf = e4m3x4_to_f32x4(v4);
+        const float4 kv4 = make_float4(kf.x * sk, kf.y * sk, kf.z * sk, kf.w * sk);
+        const float4 vv4 = make_float4(vf.x * sv, vf.y * sv, vf.z * sv, vf.w * sv);
+        attend(kv4, vv4, kp, OLD);
+        pk += step;
+        pv += step;
+        skp += step_sc;
+        svp += step_sc;
+        if constexpr (SWA) {
+            pr += 4;
+            if (pr >= cap) { pr -= cap; pk -= wrap; pv -= wrap; skp -= wrap_sc; svp -= wrap_sc; }
+        }
+    }
+}
+
+template <class Attend>
+__device__ __forceinline__ void ink_attn_walk_f8_committed(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int kp0, int kp_end, int qp, Attend& attend) {
+    if (kp0 >= kp_end) return;
+    if (kv.is_swa) {
+        ink_attn_walk_f8_seg<false, false, true>(kv, sl, kh, lane, kp0, kp_end, attend);
+        return;
+    }
+    const int T = max(0, qp - kInkRelExtent + 1);
+    const int D = (kv.host_cap > 0) ? kv.dev_cap : 0x7fffffff;
+    int a = kp0, d = kp0;
+    if (T > kp0) {
+        const long long st = ((long long)T - kp0 + 3) / 4;
+        const long long k = (long long)kp0 + 4 * st;
+        a = (int)(k < (long long)kp_end ? k : (long long)kp_end);
+    }
+    if (D > kp0) {
+        const long long st = ((long long)D - kp0 + 3) / 4;
+        const long long k = (long long)kp0 + 4 * st;
+        d = (int)(k < (long long)kp_end ? k : (long long)kp_end);
+    }
+    const int b1 = a < d ? a : d;
+    const int b2 = a < d ? d : a;
+    auto seg = [&](int kb, int ke) {
+        if (kb >= ke) return;
+        const bool host = (kb >= D);
+        const bool old = (kb < T);
+        if (host) {
+            if (old) ink_attn_walk_f8_seg<true, true, false>(kv, sl, kh, lane, kb, ke, attend);
+            else     ink_attn_walk_f8_seg<true, false, false>(kv, sl, kh, lane, kb, ke, attend);
+        } else {
+            if (old) ink_attn_walk_f8_seg<false, true, false>(kv, sl, kh, lane, kb, ke, attend);
+            else     ink_attn_walk_f8_seg<false, false, false>(kv, sl, kh, lane, kb, ke, attend);
+        }
+    };
+    seg(kp0, b1);
+    seg(b1, b2);
+    seg(b2, kp_end);
+}
+
+template <int FMT, class Attend>
+__device__ __forceinline__ void ink_attn_walk_gen_committed(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int kp0, int kp_end, Attend& attend) {
+    if (kp0 >= kp_end) return;
+    if constexpr (FMT == 1) {
+        if (kv.is_swa) {
+            ink_attn_walk_f8_seg<false, false, true>(kv, sl, kh, lane, kp0, kp_end, attend);
+            return;
+        }
+        int host_start = kp_end;
+        if (kv.host_cap > 0) {
+            if (kp0 >= kv.dev_cap) {
+                host_start = kp0;
+            } else {
+                const long long steps = ((long long)kv.dev_cap - kp0 + 3) / 4;
+                const long long hs = (long long)kp0 + 4 * steps;
+                host_start = (int)(hs < (long long)kp_end ? hs : (long long)kp_end);
+            }
+        }
+        ink_attn_walk_f8_seg<false, false, false>(kv, sl, kh, lane, kp0, host_start, attend);
+        if (host_start < kp_end)
+            ink_attn_walk_f8_seg<true, false, false>(kv, sl, kh, lane, host_start, kp_end, attend);
+        return;
+    }
+    int host_start = kp_end;
+    if (!kv.is_swa && kv.host_cap > 0) {
+        if (kp0 >= kv.dev_cap) {
+            host_start = kp0;
+        } else {
+            const long long steps = ((long long)kv.dev_cap - kp0 + 3) / 4;
+            const long long hs = (long long)kp0 + 4 * steps;
+            host_start = (int)(hs < (long long)kp_end ? hs : (long long)kp_end);
+        }
+    }
+    ink_splitk_walk_range<FMT, false>(kv, sl, kh, lane, 0, nullptr, nullptr, nullptr, 0, kp0, host_start, attend);
+    if (host_start < kp_end)
+        ink_splitk_walk_range<FMT, true>(kv, sl, kh, lane, 0, nullptr, nullptr, nullptr, 0, host_start, kp_end, attend);
+}
+
+template <int FMT, class Attend>
+__device__ __forceinline__ void ink_splitk_walk(
+    const InkKvVisitDesc& kv, int sl, int kh, int lane, int m,
+    int s_beg, int s_end, int warp,
+    const float* tree_k, const float* tree_v, const uint8_t* tree_anc, int tp0, int qp,
+    Attend& attend) {
+    const int kp0 = s_beg + warp;
+    if (kp0 >= s_end) return;
+    int committed_end = s_end;
+    if (tree_k && tp0 > kp0) {
+        const long long st = ((long long)tp0 - kp0 + 3) / 4;
+        const long long k = (long long)kp0 + 4 * st;
+        committed_end = (int)(k < (long long)s_end ? k : (long long)s_end);
+    } else if (tree_k) {
+        committed_end = kp0;
+    }
+    if (!kv.is_swa) committed_end = min(committed_end, kv.cap_pos);
+    if (committed_end > kp0) {
+        if constexpr (FMT == 0) ink_attn_walk_f16_committed(kv, sl, kh, lane, kp0, committed_end, qp, attend);
+        else ink_attn_walk_gen_committed<FMT>(kv, sl, kh, lane, kp0, committed_end, attend);
+    }
+    if (tree_k && committed_end < s_end) {
+        for (int kp = committed_end; kp < s_end; kp += 4) {
+            if (kv.is_swa && (qp - kp) >= kInkSwaWin) continue;
+            const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + (kp - tp0)];
+            const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
+            const float4 kv4 = *(const float4*)(tree_k + tbase);
+            const float4 vv4 = *(const float4*)(tree_v + tbase);
+            attend(kv4, vv4, kp, false);
+        }
     }
 }
 
@@ -281,8 +601,19 @@ __global__ void __launch_bounds__(128) k_ink_post_qkv_fused(
         }
 
         if (mode == 2) {
-            // Round to FP16 when KV cache is FP16 so tree_k/tree_v are 100% bitwise identical to committed KV reads!
-            const float kv_val = (kv.kv_fmt != 0) ? val : __half2float(__float2half_rn(fminf(fmaxf(val, -65504.0f), 65504.0f)));
+            // Round to the committed KV format so tree_k/tree_v match committed KV reads bit for bit.
+            float kv_val = val;
+            if (kv.kv_fmt == 0) {
+                kv_val = __half2float(__float2half_rn(fminf(fmaxf(val, -65504.0f), 65504.0f)));
+            } else if (kv.kv_fmt == 1) {
+                const float mv = warp_max(fabsf(val));
+                if ((tid & 31) == 0) sh[tid >> 5] = mv;
+                __syncthreads();
+                const float am = fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3]));
+                const float sc = am > 0.0f ? (am * (1.0f / 448.0f)) : 1.0f;
+                const __nv_fp8_e4m3 qv(fminf(fmaxf(val / sc, -448.0f), 448.0f));
+                kv_val = e4m3_to_f32(qv.__x) * sc;
+            }
             (is_k ? k_out : v_out)[(size_t)m * kInkKVDim + c] = kv_val;
             (is_k ? stage_k : stage_v)[(size_t)m * kInkKVDim + c] = val;
         } else {
@@ -313,30 +644,46 @@ __global__ void __launch_bounds__(128) k_ink_post_qkv_fused(
 
 // ---- Precompute relative-position bias table for a batch of M queries:
 //      rel_table[m, h, dist] = sum_{c=0..15} r[m, h, c] * rel_proj_pad[c, dist] for dist in 0..1024!
-//      Grid: (24 heads, M tokens) — wait: 1025 cols = 4 iterations of 256 threads! Only 16 FMAs/thread -> < 5 us!
-__global__ void __launch_bounds__(256) k_ink_rel_table(
+//      Grid: (16 distance tiles of 64, M tokens), Block: 128 threads (2 heads x 64 distances per pass, 12 passes).
+//      Each block loads one 4 KiB rel_proj tile once and reuses it for all 24 heads (the old 24 blocks each
+//      streamed all 64 KiB of rel_proj).
+__global__ void __launch_bounds__(128) k_ink_rel_table(
     const float* __restrict__ r,          // [M, 24, 16]
     const float* __restrict__ rel_proj,   // [16, 1024] F32 (note: col 1024 is implicitly 0.0f!)
     float* __restrict__ table,            // [M, 24, 1025] F32
     int M) {
     INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
+    const int tile = blockIdx.x;
     const int m = blockIdx.y;
-    const int h = blockIdx.x;  // 0..23
-    if (m >= M || h >= kInkHeads) return;
-    __shared__ float sr[kInkDRel];
-    if (threadIdx.x < kInkDRel) sr[threadIdx.x] = r[((size_t)m * kInkHeads + h) * kInkDRel + threadIdx.x];
+    if (m >= M || tile * 64 >= kInkRelExtent) return;
+    const int tid = threadIdx.x;
+    __shared__ float srel[kInkDRel][64];
+    __shared__ float sr[kInkHeads][kInkDRel];
+    for (int i = tid; i < kInkDRel * 64; i += 128) {
+        const int c = i >> 6, d = i & 63;
+        srel[c][d] = rel_proj[(size_t)c * kInkRelExtent + tile * 64 + d];
+    }
+    for (int i = tid; i < kInkHeads * kInkDRel; i += 128) {
+        const int h = i / kInkDRel, c = i % kInkDRel;
+        sr[h][c] = r[((size_t)m * kInkHeads + h) * kInkDRel + c];
+    }
     __syncthreads();
-
-    float* dst = table + ((size_t)m * kInkHeads + h) * (kInkRelExtent + 1);
-    for (int d = threadIdx.x; d < kInkRelExtent; d += 256) {
+    const int dl = tid & 63;
+    const int hstart = tid >> 6;
+    float rv[kInkDRel];
+#pragma unroll
+    for (int c = 0; c < kInkDRel; ++c) rv[c] = srel[c][dl];
+#pragma unroll
+    for (int k = 0; k < kInkHeads / 2; ++k) {
+        const int h = hstart + 2 * k;
         float acc = 0.0f;
 #pragma unroll
-        for (int c = 0; c < kInkDRel; ++c) {
-            acc = fmaf(sr[c], rel_proj[(size_t)c * kInkRelExtent + d], acc);
-        }
-        dst[d] = acc;
+        for (int c = 0; c < kInkDRel; ++c) acc = fmaf(sr[h][c], rv[c], acc);
+        table[((size_t)m * kInkHeads + h) * (kInkRelExtent + 1) + tile * 64 + dl] = acc;
     }
-    if (threadIdx.x == 0) dst[kInkRelExtent] = 0.0f;
+    if (tid == 0)
+        for (int h = 0; h < kInkHeads; ++h)
+            table[((size_t)m * kInkHeads + h) * (kInkRelExtent + 1) + kInkRelExtent] = 0.0f;
 }
 
 // The same table for the first `max_dist` distances only (RTX 50 fast mode, the multi-chain verify: positions are < cur_max_pos + 1, the rest is never read).
@@ -545,6 +892,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
     const float* rt0 = rel_table + ((size_t)m * kInkHeads + h0 + 0) * (kInkRelExtent + 1);
     const float* rt1 = rel_table + ((size_t)m * kInkHeads + h0 + 1) * (kInkRelExtent + 1);
     const float* rt2 = rel_table + ((size_t)m * kInkHeads + h0 + 2) * (kInkRelExtent + 1);
+    const float z0 = rt0[kInkRelExtent], z1 = rt1[kInkRelExtent], z2 = rt2[kInkRelExtent];
 
     const int tp0 = tree_k ? q_pos[0] : tree_p0;
     const int k_start = kv.is_swa ? max(0, qp - kInkSwaWin + 1) : 0;
@@ -567,40 +915,36 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
     };
     float a[3][4] = {};
 
-    auto attend3 = [&](float4 kv4, float4 vv4, int k_pos) {
+    auto attend3 = [&](float4 kv4, float4 vv4, int k_pos, bool old) {
         const int dist = min(max(qp - k_pos, 0), kInkRelExtent);
-        float d0 = warp_sum(qv0.x * kv4.x + qv0.y * kv4.y + qv0.z * kv4.z + qv0.w * kv4.w) * scale + rt0[dist];
-        float d1 = warp_sum(qv1.x * kv4.x + qv1.y * kv4.y + qv1.z * kv4.z + qv1.w * kv4.w) * scale + rt1[dist];
-        float d2 = warp_sum(qv2.x * kv4.x + qv2.y * kv4.y + qv2.z * kv4.z + qv2.w * kv4.w) * scale + rt2[dist];
-        const float sc[3] = {d0, d1, d2};
+        const float b0 = old ? z0 : rt0[dist];
+        const float b1 = old ? z1 : rt1[dist];
+        const float b2 = old ? z2 : rt2[dist];
+        const float sc[3] = {
+            __fmaf_rn(warp_sum(__fmaf_rn(qv0.w, kv4.w, __fmaf_rn(qv0.z, kv4.z, __fmaf_rn(qv0.y, kv4.y, __fmul_rn(qv0.x, kv4.x))))), scale, b0),
+            __fmaf_rn(warp_sum(__fmaf_rn(qv1.w, kv4.w, __fmaf_rn(qv1.z, kv4.z, __fmaf_rn(qv1.y, kv4.y, __fmul_rn(qv1.x, kv4.x))))), scale, b1),
+            __fmaf_rn(warp_sum(__fmaf_rn(qv2.w, kv4.w, __fmaf_rn(qv2.z, kv4.z, __fmaf_rn(qv2.y, kv4.y, __fmul_rn(qv2.x, kv4.x))))), scale, b2)
+        };
 #pragma unroll
         for (int r = 0; r < 3; ++r) {
             const float mn = fmaxf(mw[r], sc[r]);
             const float al = __expf(mw[r] - mn);
             const float p  = __expf(sc[r] - mn);
-            lw[r] = lw[r] * al + p;
-            a[r][0] = a[r][0] * al + p * vv4.x;
-            a[r][1] = a[r][1] * al + p * vv4.y;
-            a[r][2] = a[r][2] * al + p * vv4.z;
-            a[r][3] = a[r][3] * al + p * vv4.w;
+            lw[r] = __fmaf_rn(lw[r], al, p);
+            a[r][0] = __fmaf_rn(p, vv4.x, __fmul_rn(a[r][0], al));
+            a[r][1] = __fmaf_rn(p, vv4.y, __fmul_rn(a[r][1], al));
+            a[r][2] = __fmaf_rn(p, vv4.z, __fmul_rn(a[r][2], al));
+            a[r][3] = __fmaf_rn(p, vv4.w, __fmul_rn(a[r][3], al));
             mw[r] = mn;
         }
     };
 
     // Unified bit-exact loop: every key kp (committed OR tree ancestor!) lands in the EXACT same (split, warp) as M=1!
-    for (int kp = s_beg + warp; kp < s_end; kp += 4) {
-        float4 kv4, vv4;
-        if (tree_k && kp >= tp0) {
-            const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + (kp - tp0)];
-            const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + lane * 4;
-            kv4 = *(const float4*)(tree_k + tbase);
-            vv4 = *(const float4*)(tree_v + tbase);
-        } else {
-            if (!kv.is_swa && (kp < 0 || kp >= kv.cap_pos)) continue;
-            const int p_idx = kv.is_swa ? (kp % kv.cap_pos) : kp;
-            ink_kv_load4(kv, sl, p_idx, kh, lane, kv4, vv4);
-        }
-        attend3(kv4, vv4, kp);
+    switch (kv.kv_fmt) {
+        case 0: ink_splitk_walk<0>(kv, sl, kh, lane, m, s_beg, s_end, warp, tree_k, tree_v, tree_anc, tp0, qp, attend3); break;
+        case 1: ink_splitk_walk<1>(kv, sl, kh, lane, m, s_beg, s_end, warp, tree_k, tree_v, tree_anc, tp0, qp, attend3); break;
+        case 2: ink_splitk_walk<2>(kv, sl, kh, lane, m, s_beg, s_end, warp, tree_k, tree_v, tree_anc, tp0, qp, attend3); break;
+        default: ink_splitk_walk<3>(kv, sl, kh, lane, m, s_beg, s_end, warp, tree_k, tree_v, tree_anc, tp0, qp, attend3); break;
     }
 
     // Merge 4 warps inside this split for each of the 3 Q heads -> write to part_m / part_l / part_o!
@@ -619,14 +963,262 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk(
             float w1 = sm_l[1] > 0.0f ? __expf(sm_m[1] - mg) : 0.0f;
             float w2 = sm_l[2] > 0.0f ? __expf(sm_m[2] - mg) : 0.0f;
             float w3 = sm_l[3] > 0.0f ? __expf(sm_m[3] - mg) : 0.0f;
-            const float lt = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+            const float lt = __fmaf_rn(sm_l[3], w3, __fmaf_rn(sm_l[2], w2, __fmaf_rn(sm_l[0], w0, __fmul_rn(sm_l[1], w1))));
             const size_t idx_sp = ((size_t)m * kInkHeads + h0 + r) * n_splits + sp;
             if (lane == 0) { part_m[idx_sp] = mg; part_l[idx_sp] = lt; }
-            *(float4*)(part_o + idx_sp * kInkHeadDim + lane * 4) = make_float4(
-                sm_a[0][lane * 4 + 0] * w0 + sm_a[1][lane * 4 + 0] * w1 + sm_a[2][lane * 4 + 0] * w2 + sm_a[3][lane * 4 + 0] * w3,
-                sm_a[0][lane * 4 + 1] * w0 + sm_a[1][lane * 4 + 1] * w1 + sm_a[2][lane * 4 + 1] * w2 + sm_a[3][lane * 4 + 1] * w3,
-                sm_a[0][lane * 4 + 2] * w0 + sm_a[1][lane * 4 + 2] * w1 + sm_a[2][lane * 4 + 2] * w2 + sm_a[3][lane * 4 + 2] * w3,
-                sm_a[0][lane * 4 + 3] * w0 + sm_a[1][lane * 4 + 3] * w1 + sm_a[2][lane * 4 + 3] * w2 + sm_a[3][lane * 4 + 3] * w3);
+            float o4[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c)
+                o4[c] = __fmaf_rn(sm_a[3][lane * 4 + c], w3, __fmaf_rn(sm_a[2][lane * 4 + c], w2, __fmaf_rn(sm_a[0][lane * 4 + c], w0, __fmul_rn(sm_a[1][lane * 4 + c], w1))));
+            *(float4*)(part_o + idx_sp * kInkHeadDim + lane * 4) = make_float4(o4[0], o4[1], o4[2], o4[3]);
+        }
+        __syncthreads();
+    }
+}
+
+// 16-lane-per-key split-K: each half-warp owns 8 dims of a key (16-byte loads), so a warp
+// processes two keys per step and halves the softmax/control instruction count per key.
+__device__ __forceinline__ float ink_warp_sum16(float v) {
+#pragma unroll
+    for (int o = 8; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o, 16);
+    return v;
+}
+
+__device__ __forceinline__ float ink_dot8_rn(float4 qa, float4 qb, float4 ka, float4 kb) {
+    float t = __fmul_rn(qa.x, ka.x);
+    t = __fmaf_rn(qa.y, ka.y, t);
+    t = __fmaf_rn(qa.z, ka.z, t);
+    t = __fmaf_rn(qa.w, ka.w, t);
+    t = __fmaf_rn(qb.x, kb.x, t);
+    t = __fmaf_rn(qb.y, kb.y, t);
+    t = __fmaf_rn(qb.z, kb.z, t);
+    t = __fmaf_rn(qb.w, kb.w, t);
+    return t;
+}
+
+template <bool SWA, bool TREE, int FMT = 0>
+__global__ void __launch_bounds__(128) k_ink_flash_gqa_splitk_v2(
+    const float* __restrict__ q,
+    const float* __restrict__ rel_table,
+    const float* __restrict__ sinks,
+    InkKvVisitDesc kv,
+    const int32_t* __restrict__ slots,
+    int slot0,
+    const int32_t* __restrict__ q_pos,
+    const float* __restrict__ tree_k,
+    const float* __restrict__ tree_v,
+    const uint8_t* __restrict__ tree_anc,
+    const uint8_t* __restrict__ tree_dep,
+    int tree_p0,
+    float* __restrict__ part_m,
+    float* __restrict__ part_l,
+    float* __restrict__ part_o,
+    int M,
+    int n_splits = kInkAttnSplits) {
+    INK_PDL_WAIT();
+    const int kh = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int m  = blockIdx.z;
+    if (kh >= kInkKVHeads || sp >= n_splits || m >= M) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int half = lane >> 4;
+    const int sub  = lane & 15;
+    const int hw   = warp * 2 + half;
+    const int sl   = slots ? slots[m] : slot0;
+    const int qp   = q_pos[m];
+    const float scale = 0.08838834764831845f;
+    const int h0 = 3 * kh;
+
+    float4 qa[3], qb[3];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const float* qr = q + (((size_t)m * kInkHeads + h0 + r) * kInkHeadDim) + sub * 8;
+        qa[r] = *(const float4*)(qr);
+        qb[r] = *(const float4*)(qr + 4);
+    }
+    const float* rt0 = rel_table + ((size_t)m * kInkHeads + h0 + 0) * (kInkRelExtent + 1);
+    const float* rt1 = rel_table + ((size_t)m * kInkHeads + h0 + 1) * (kInkRelExtent + 1);
+    const float* rt2 = rel_table + ((size_t)m * kInkHeads + h0 + 2) * (kInkRelExtent + 1);
+    const float z0 = rt0[kInkRelExtent], z1 = rt1[kInkRelExtent], z2 = rt2[kInkRelExtent];
+
+    const int tp0 = tree_k ? q_pos[0] : tree_p0;
+    const int k_start = SWA ? max(0, qp - kInkSwaWin + 1) : 0;
+    const int k_end   = qp + 1;
+    const int k_len   = max(0, k_end - k_start);
+    const int per_sp  = (k_len + n_splits - 1) / n_splits;
+    const int s_beg   = k_start + sp * per_sp;
+    const int s_end   = min(k_end, s_beg + per_sp);
+
+    const bool first = (sp == 0 && hw == 0);
+    float mw[3], lw[3], a[3][8];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        mw[r] = first ? sinks[(size_t)m * kInkHeads + h0 + r] : -1e30f;
+        lw[r] = first ? 1.0f : 0.0f;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) a[r][c] = 0.0f;
+    }
+
+    const int cap = kv.cap_pos;
+    const int stride = kv.host_cap > 0 ? kv.dev_cap : cap;
+    const int base0 = s_beg + 2 * warp;
+    const int kp0 = base0 + half;
+    const int ring0 = SWA ? (kp0 % cap) : 0;
+    const int pos0 = SWA ? ring0 : (kp0 < s_end ? kp0 : 0);
+    const size_t hbase = ((size_t)sl * stride + (size_t)pos0) * kInkKVHeads + (size_t)kh;
+    const size_t off = hbase * kInkHeadDim + (size_t)sub * 8;
+    const __half* pk16 = nullptr;
+    const __half* pv16 = nullptr;
+    const uint8_t* pk8 = nullptr;
+    const uint8_t* pv8 = nullptr;
+    const float* skp = nullptr;
+    const float* svp = nullptr;
+    if constexpr (FMT == 0) {
+        pk16 = kv.k_f16 + off;
+        pv16 = kv.v_f16 + off;
+    } else {
+        pk8 = kv.k_f8 + off;
+        pv8 = kv.v_f8 + off;
+        skp = kv.k_sc + hbase;
+        svp = kv.v_sc + hbase;
+    }
+    const ptrdiff_t step = (ptrdiff_t)(8 * kInkKVHeads * kInkHeadDim);
+    const ptrdiff_t wrap = (ptrdiff_t)((size_t)cap * kInkKVHeads * kInkHeadDim);
+    const ptrdiff_t step_sc = (ptrdiff_t)(8 * kInkKVHeads);
+    const ptrdiff_t wrap_sc = (ptrdiff_t)((size_t)cap * kInkKVHeads);
+    int ring = ring0;
+
+    for (int base = base0, kp = kp0; base < s_end; base += 8, kp += 8) {
+        const bool in_range = kp < s_end;
+        bool use = in_range;
+        if (TREE && SWA && use && kp >= tp0 && (qp - kp) >= kInkSwaWin) use = false;
+        float4 ka, kb, va, vb;
+        if (TREE && in_range && kp >= tp0) {
+            const int anc_node = (int)tree_anc[m * kInkMaxTreeDepth + (kp - tp0)];
+            const size_t tbase = ((size_t)anc_node * kInkKVHeads + kh) * kInkHeadDim + sub * 8;
+            ka = *(const float4*)(tree_k + tbase);
+            kb = *(const float4*)(tree_k + tbase + 4);
+            va = *(const float4*)(tree_v + tbase);
+            vb = *(const float4*)(tree_v + tbase + 4);
+        } else if (in_range) {
+            if constexpr (FMT == 0) {
+                const uint4 kr = *(const uint4*)pk16;
+                const uint4 vr = *(const uint4*)pv16;
+                const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
+                const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
+                const float2 k2 = __half22float2(*reinterpret_cast<const __half2*>(&kr.z));
+                const float2 k3 = __half22float2(*reinterpret_cast<const __half2*>(&kr.w));
+                const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
+                const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
+                const float2 v2 = __half22float2(*reinterpret_cast<const __half2*>(&vr.z));
+                const float2 v3 = __half22float2(*reinterpret_cast<const __half2*>(&vr.w));
+                ka = make_float4(k0.x, k0.y, k1.x, k1.y);
+                kb = make_float4(k2.x, k2.y, k3.x, k3.y);
+                va = make_float4(v0.x, v0.y, v1.x, v1.y);
+                vb = make_float4(v2.x, v2.y, v3.x, v3.y);
+            } else {
+                const uint2 kr = *(const uint2*)pk8;
+                const uint2 vr = *(const uint2*)pv8;
+                const float sk = *skp;
+                const float sv = *svp;
+                const float4 k0 = e4m3x4_to_f32x4(kr.x);
+                const float4 k1 = e4m3x4_to_f32x4(kr.y);
+                const float4 v0 = e4m3x4_to_f32x4(vr.x);
+                const float4 v1 = e4m3x4_to_f32x4(vr.y);
+                ka = make_float4(k0.x * sk, k0.y * sk, k0.z * sk, k0.w * sk);
+                kb = make_float4(k1.x * sk, k1.y * sk, k1.z * sk, k1.w * sk);
+                va = make_float4(v0.x * sv, v0.y * sv, v0.z * sv, v0.w * sv);
+                vb = make_float4(v1.x * sv, v1.y * sv, v1.z * sv, v1.w * sv);
+            }
+        } else {
+            ka = kb = va = vb = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        const int dist = min(max(qp - kp, 0), kInkRelExtent);
+        float b0, b1, b2;
+        if (dist < kInkRelExtent) {
+            b0 = rt0[dist]; b1 = rt1[dist]; b2 = rt2[dist];
+        } else {
+            b0 = z0; b1 = z1; b2 = z2;
+        }
+        const float s0 = __fmaf_rn(ink_warp_sum16(ink_dot8_rn(qa[0], qb[0], ka, kb)), scale, b0);
+        const float s1 = __fmaf_rn(ink_warp_sum16(ink_dot8_rn(qa[1], qb[1], ka, kb)), scale, b1);
+        const float s2 = __fmaf_rn(ink_warp_sum16(ink_dot8_rn(qa[2], qb[2], ka, kb)), scale, b2);
+        if (use) {
+            const float sc[3] = {s0, s1, s2};
+#pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                const float mn = fmaxf(mw[r], sc[r]);
+                const float al = __expf(mw[r] - mn);
+                const float p  = __expf(sc[r] - mn);
+                lw[r] = __fmaf_rn(lw[r], al, p);
+                a[r][0] = __fmaf_rn(p, va.x, __fmul_rn(a[r][0], al));
+                a[r][1] = __fmaf_rn(p, va.y, __fmul_rn(a[r][1], al));
+                a[r][2] = __fmaf_rn(p, va.z, __fmul_rn(a[r][2], al));
+                a[r][3] = __fmaf_rn(p, va.w, __fmul_rn(a[r][3], al));
+                a[r][4] = __fmaf_rn(p, vb.x, __fmul_rn(a[r][4], al));
+                a[r][5] = __fmaf_rn(p, vb.y, __fmul_rn(a[r][5], al));
+                a[r][6] = __fmaf_rn(p, vb.z, __fmul_rn(a[r][6], al));
+                a[r][7] = __fmaf_rn(p, vb.w, __fmul_rn(a[r][7], al));
+                mw[r] = mn;
+            }
+        }
+        if constexpr (FMT == 0) {
+            pk16 += step;
+            pv16 += step;
+        } else {
+            pk8 += step;
+            pv8 += step;
+            skp += step_sc;
+            svp += step_sc;
+        }
+        if (SWA) {
+            ring += 8;
+            if (ring >= cap) {
+                ring -= cap;
+                if constexpr (FMT == 0) {
+                    pk16 -= wrap;
+                    pv16 -= wrap;
+                } else {
+                    pk8 -= wrap;
+                    pv8 -= wrap;
+                    skp -= wrap_sc;
+                    svp -= wrap_sc;
+                }
+            }
+        }
+    }
+
+    __shared__ float sm_m[8], sm_l[8], sm_a[8][kInkHeadDim];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        if (sub == 0) { sm_m[hw] = mw[r]; sm_l[hw] = lw[r]; }
+#pragma unroll
+        for (int c = 0; c < 8; ++c) sm_a[hw][sub * 8 + c] = a[r][c];
+        __syncthreads();
+        if (warp == 0) {
+            float mg = sm_m[0];
+#pragma unroll
+            for (int h = 1; h < 8; ++h) mg = fmaxf(mg, sm_m[h]);
+            float w[8];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) w[h] = sm_l[h] > 0.0f ? __expf(sm_m[h] - mg) : 0.0f;
+            float lt = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 8; ++h) lt = __fmaf_rn(sm_l[h], w[h], lt);
+            const size_t idx_sp = ((size_t)m * kInkHeads + h0 + r) * n_splits + sp;
+            if (lane == 0) { part_m[idx_sp] = mg; part_l[idx_sp] = lt; }
+            float o[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                float acc = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 8; ++h) acc = __fmaf_rn(sm_a[h][lane * 4 + c], w[h], acc);
+                o[c] = acc;
+            }
+            *(float4*)(part_o + idx_sp * kInkHeadDim + lane * 4) = make_float4(o[0], o[1], o[2], o[3]);
         }
         __syncthreads();
     }
@@ -670,6 +1262,55 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_merge(
     out[obase] = val;
 }
 
+template <int NSP>
+__global__ void __launch_bounds__(128) k_ink_flash_gqa_merge_n(
+    const float* __restrict__ part_m,
+    const float* __restrict__ part_l,
+    const float* __restrict__ part_o,
+    const float* __restrict__ gate_attn,
+    float* __restrict__ out,
+    int M) {
+    INK_PDL_WAIT();
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int d = threadIdx.x;
+    if (h >= kInkHeads || m >= M) return;
+    const size_t base_sp = ((size_t)m * kInkHeads + h) * NSP;
+    float mg = -1e30f;
+#pragma unroll
+    for (int s = 0; s < NSP; ++s) {
+        const float ls = part_l[base_sp + s];
+        if (ls > 0.0f) mg = fmaxf(mg, part_m[base_sp + s]);
+    }
+    float lt = 0.0f;
+    float acc = 0.0f;
+#pragma unroll
+    for (int s = 0; s < NSP; ++s) {
+        const float ls = part_l[base_sp + s];
+        if (ls > 0.0f) {
+            const float w = __expf(part_m[base_sp + s] - mg);
+            lt += ls * w;
+            acc = fmaf(part_o[(base_sp + s) * kInkHeadDim + d], w, acc);
+        }
+    }
+    float val = acc / lt;
+    const size_t obase = ((size_t)m * kInkHeads + h) * kInkHeadDim + d;
+    if (gate_attn) val *= 1.0f / (1.0f + __expf(-gate_attn[obase]));
+    out[obase] = val;
+}
+
+inline void ink_launch_flash_gqa_merge(
+    cudaStream_t st, const float* part_m, const float* part_l, const float* part_o,
+    const float* gate_attn, float* out, int M, int n_splits) {
+    const dim3 gr(kInkHeads, M);
+    switch (n_splits) {
+        case 8:  k_ink_flash_gqa_merge_n<8><<<gr, 128, 0, st>>>(part_m, part_l, part_o, gate_attn, out, M); return;
+        case 16: k_ink_flash_gqa_merge_n<16><<<gr, 128, 0, st>>>(part_m, part_l, part_o, gate_attn, out, M); return;
+        case 32: k_ink_flash_gqa_merge_n<32><<<gr, 128, 0, st>>>(part_m, part_l, part_o, gate_attn, out, M); return;
+        default: k_ink_flash_gqa_merge<<<gr, 128, 0, st>>>(part_m, part_l, part_o, gate_attn, out, M, n_splits); return;
+    }
+}
+
 // Prefill / Large-M Flash-GQA with 3-Head GQA KV Sharing (reads K and V ONCE for all 3 Q heads -> 3x faster prefill!)
 // Grid: (8 KV heads, M tokens), Block: 128 threads (4 warps)
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_gqa3(
@@ -701,6 +1342,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_gqa3(
     const float* rt0 = rel_table + ((size_t)m * kInkHeads + h0 + 0) * (kInkRelExtent + 1);
     const float* rt1 = rel_table + ((size_t)m * kInkHeads + h0 + 1) * (kInkRelExtent + 1);
     const float* rt2 = rel_table + ((size_t)m * kInkHeads + h0 + 2) * (kInkRelExtent + 1);
+    const float z0 = rt0[kInkRelExtent], z1 = rt1[kInkRelExtent], z2 = rt2[kInkRelExtent];
 
     const int k_start = kv.is_swa ? max(0, qp - kInkSwaWin + 1) : 0;
     const int k_end   = qp + 1;
@@ -713,16 +1355,15 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_gqa3(
     float lw[3] = { (warp == 0) ? 1.0f : 0.0f, (warp == 0) ? 1.0f : 0.0f, (warp == 0) ? 1.0f : 0.0f };
     float a[3][4] = {};
 
-    const int k_end_safe = kv.is_swa ? k_end : min(k_end, kv.cap_pos);
-    for (int kp = k_start + warp; kp < k_end_safe; kp += 4) {
-        const int p_idx = kv.is_swa ? (kp % kv.cap_pos) : kp;
-        float4 kv4, vv4;
-        ink_kv_load4(kv, sl, p_idx, kh, lane, kv4, vv4);
+    auto attend3 = [&](float4 kv4, float4 vv4, int kp, bool old) {
         const int dist = min(max(qp - kp, 0), kInkRelExtent);
+        const float b0 = old ? z0 : rt0[dist];
+        const float b1 = old ? z1 : rt1[dist];
+        const float b2 = old ? z2 : rt2[dist];
         const float sc[3] = {
-            warp_sum(qv0.x * kv4.x + qv0.y * kv4.y + qv0.z * kv4.z + qv0.w * kv4.w) * scale + rt0[dist],
-            warp_sum(qv1.x * kv4.x + qv1.y * kv4.y + qv1.z * kv4.z + qv1.w * kv4.w) * scale + rt1[dist],
-            warp_sum(qv2.x * kv4.x + qv2.y * kv4.y + qv2.z * kv4.z + qv2.w * kv4.w) * scale + rt2[dist]
+            warp_sum(qv0.x * kv4.x + qv0.y * kv4.y + qv0.z * kv4.z + qv0.w * kv4.w) * scale + b0,
+            warp_sum(qv1.x * kv4.x + qv1.y * kv4.y + qv1.z * kv4.z + qv1.w * kv4.w) * scale + b1,
+            warp_sum(qv2.x * kv4.x + qv2.y * kv4.y + qv2.z * kv4.z + qv2.w * kv4.w) * scale + b2
         };
 #pragma unroll
         for (int r = 0; r < 3; ++r) {
@@ -735,6 +1376,16 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_gqa3(
             a[r][2] = a[r][2] * al + p * vv4.z;
             a[r][3] = a[r][3] * al + p * vv4.w;
             mw[r] = mn;
+        }
+    };
+    const int k_end_safe = kv.is_swa ? k_end : min(k_end, kv.cap_pos);
+    const int kp0 = k_start + warp;
+    if (kp0 < k_end_safe) {
+        switch (kv.kv_fmt) {
+            case 0: ink_attn_walk_f16_committed(kv, sl, kh, lane, kp0, k_end_safe, qp, attend3); break;
+            case 1: ink_attn_walk_f8_committed(kv, sl, kh, lane, kp0, k_end_safe, qp, attend3); break;
+            case 2: ink_attn_walk_gen_committed<2>(kv, sl, kh, lane, kp0, k_end_safe, attend3); break;
+            default: ink_attn_walk_gen_committed<3>(kv, sl, kh, lane, kp0, k_end_safe, attend3); break;
         }
     }
 
@@ -766,6 +1417,359 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_gqa3(
         }
         __syncthreads();
     }
+}
+
+// Quarter-warp tiled prefill attention: one warp owns four query rows (one per
+// 8-lane group, 16 dims/lane). A CTA owns 16 consecutive query rows for one KV
+// head; K/V tiles are loaded once into shared memory. The dot reduction collapses
+// the 32-lane warp_sum tree locally (steps 16 and 8), then reduces the 8 lanes.
+__device__ __forceinline__ float ink_pf_warp_sum_qtr(float v) {
+#pragma unroll
+    for (int o = 4; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o, 8);
+    return v;
+}
+
+__device__ __forceinline__ float ink_pf_dot4(float4 q, float4 k) {
+    return __fmaf_rn(q.w, k.w, __fmaf_rn(q.z, k.z, __fmaf_rn(q.y, k.y, __fmul_rn(q.x, k.x))));
+}
+
+__device__ __forceinline__ uint2 ink_pf_pack_h4(float4 f) {
+    const __half2 h0 = __floats2half2_rn(fminf(fmaxf(f.x, -65504.0f), 65504.0f), fminf(fmaxf(f.y, -65504.0f), 65504.0f));
+    const __half2 h1 = __floats2half2_rn(fminf(fmaxf(f.z, -65504.0f), 65504.0f), fminf(fmaxf(f.w, -65504.0f), 65504.0f));
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+template <int FMT, bool SWA>
+__global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
+    const float* __restrict__ q,
+    const float* __restrict__ rel_table,
+    const float* __restrict__ sinks,
+    const float* __restrict__ gate_attn,
+    InkKvVisitDesc kv,
+    int slot0,
+    const int32_t* __restrict__ q_pos,
+    float* __restrict__ out,
+    int M) {
+    constexpr int BK = 32;
+    constexpr int ROWS = 16;
+    const int kh = blockIdx.y;
+    const int tile = blockIdx.x;
+    const int m_first = tile * ROWS;
+    if (kh >= kInkKVHeads || m_first >= M) return;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int grp = lane >> 3;
+    const int sub = lane & 7;
+    const int row = m_first + warp * 4 + grp;
+    const int m = min(row, M - 1);
+    const int h0 = 3 * kh;
+    const float scale = 0.08838834764831845f;
+    const int cap = kv.cap_pos;
+
+    const int m_last = min(m_first + ROWS, M) - 1;
+    const int qp_first = q_pos[m_first];
+    const int qp_last = q_pos[m_last];
+    const int k_lo = SWA ? max(0, qp_first - kInkSwaWin + 1) : 0;
+    int k_hi = qp_last + 1;
+    if constexpr (!SWA) k_hi = min(k_hi, cap);
+
+    __shared__ __align__(16) uint2 sm_k[BK][2][8][2];
+    __shared__ __align__(16) uint2 sm_v[BK][2][8][2];
+    __shared__ __align__(16) float4 sm_s[4][BK][4];
+    __shared__ __align__(16) float4 sm_b[4][BK][4];
+
+    const int units[4] = {sub, sub + 8, sub + 16, sub + 24};
+    float4 qv[3][4];
+    float4 av[3][4];
+    float mw[3], lw[3], rz[3];
+    const float* rtp = rel_table + ((size_t)m * kInkHeads + h0) * (kInkRelExtent + 1);
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            qv[r][g] = *(const float4*)(q + ((size_t)m * kInkHeads + h0 + r) * kInkHeadDim + units[g] * 4);
+            av[r][g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        rz[r] = rtp[r * (kInkRelExtent + 1) + kInkRelExtent];
+        mw[r] = sinks[(size_t)m * kInkHeads + h0 + r];
+        lw[r] = 1.0f;
+    }
+
+    int ring0 = SWA ? ((k_lo + warp) % cap) : 0;
+    for (int kt = k_lo; kt < k_hi; kt += BK) {
+        __syncthreads();
+        const int kc = min(BK, k_hi - kt);
+        const int nunits = kc * 32;
+        int rpos = ring0;
+        for (int u = tid; u < nunits; u += 128) {
+            const int kl = u >> 5;
+            const int us = u & 31;
+            const int sub_w = us & 7;
+            const int g_w = us >> 3;
+            const int kp = kt + kl;
+            bool use_host = false;
+            int stride, pos_l;
+            if constexpr (SWA) {
+                stride = cap;
+                pos_l = rpos;
+                rpos += 4;
+                if (rpos >= cap) rpos -= cap;
+            } else {
+                use_host = (kv.host_cap > 0 && kp >= kv.dev_cap);
+                stride = use_host ? kv.host_cap : (kv.host_cap > 0 ? kv.dev_cap : cap);
+                pos_l = use_host ? (kp - kv.dev_cap) : kp;
+            }
+            const size_t hbase = (((size_t)slot0 * stride + (size_t)pos_l) * kInkKVHeads + (size_t)kh);
+            const size_t base = hbase * kInkHeadDim + (size_t)us * 4;
+            if constexpr (FMT == 0) {
+                const __half* pk = use_host ? kv.h_k_f16 : kv.k_f16;
+                const __half* pv = use_host ? kv.h_v_f16 : kv.v_f16;
+                sm_k[kl][g_w >> 1][sub_w][g_w & 1] = *(const uint2*)(pk + base);
+                sm_v[kl][g_w >> 1][sub_w][g_w & 1] = *(const uint2*)(pv + base);
+            } else if constexpr (FMT == 1) {
+                const uint8_t* pk = use_host ? kv.h_k_f8 : kv.k_f8;
+                const uint8_t* pv = use_host ? kv.h_v_f8 : kv.v_f8;
+                const float sk = (use_host ? kv.h_k_sc : kv.k_sc)[hbase];
+                const float sv = (use_host ? kv.h_v_sc : kv.v_sc)[hbase];
+                const float4 kf = e4m3x4_to_f32x4(*(const uint32_t*)(pk + base));
+                const float4 vf = e4m3x4_to_f32x4(*(const uint32_t*)(pv + base));
+                sm_k[kl][g_w >> 1][sub_w][g_w & 1] = ink_pf_pack_h4(make_float4(kf.x * sk, kf.y * sk, kf.z * sk, kf.w * sk));
+                sm_v[kl][g_w >> 1][sub_w][g_w & 1] = ink_pf_pack_h4(make_float4(vf.x * sv, vf.y * sv, vf.z * sv, vf.w * sv));
+            } else if constexpr (FMT == 2) {
+                const uint8_t* pk = use_host ? kv.h_k_f8 : kv.k_f8;
+                const uint8_t* pv = use_host ? kv.h_v_f8 : kv.v_f8;
+                const float sk = (use_host ? kv.h_k_sc : kv.k_sc)[hbase];
+                const float sv = (use_host ? kv.h_v_sc : kv.v_sc)[hbase];
+                const uint32_t k4 = *(const uint32_t*)(pk + base), v4 = *(const uint32_t*)(pv + base);
+                sm_k[kl][g_w >> 1][sub_w][g_w & 1] = ink_pf_pack_h4(make_float4((float)(int8_t)(k4 & 0xFFu) * sk, (float)(int8_t)((k4 >> 8) & 0xFFu) * sk,
+                                                         (float)(int8_t)((k4 >> 16) & 0xFFu) * sk, (float)(int8_t)(k4 >> 24) * sk));
+                sm_v[kl][g_w >> 1][sub_w][g_w & 1] = ink_pf_pack_h4(make_float4((float)(int8_t)(v4 & 0xFFu) * sv, (float)(int8_t)((v4 >> 8) & 0xFFu) * sv,
+                                                         (float)(int8_t)((v4 >> 16) & 0xFFu) * sv, (float)(int8_t)(v4 >> 24) * sv));
+            } else {
+                const uint8_t* pk = use_host ? kv.h_k_f8 : kv.k_f8;
+                const uint8_t* pv = use_host ? kv.h_v_f8 : kv.v_f8;
+                const float sk = (use_host ? kv.h_k_sc : kv.k_sc)[hbase];
+                const float sv = (use_host ? kv.h_v_sc : kv.v_sc)[hbase];
+                const uint32_t k4 = *(const uint32_t*)(pk + base);
+                const uint16_t vp = *(const uint16_t*)(pv + hbase * (kInkHeadDim / 2) + (size_t)us * 2);
+                sm_k[kl][g_w >> 1][sub_w][g_w & 1] = ink_pf_pack_h4(make_float4((float)(int8_t)(k4 & 0xFFu) * sk, (float)(int8_t)((k4 >> 8) & 0xFFu) * sk,
+                                                         (float)(int8_t)((k4 >> 16) & 0xFFu) * sk, (float)(int8_t)(k4 >> 24) * sk));
+                sm_v[kl][g_w >> 1][sub_w][g_w & 1] = ink_pf_pack_h4(make_float4((float)((int)(vp & 0xFu) - 8) * sv, (float)((int)((vp >> 4) & 0xFu) - 8) * sv,
+                                                         (float)((int)((vp >> 8) & 0xFu) - 8) * sv, (float)((int)((vp >> 12) & 0xFu) - 8) * sv));
+            }
+        }
+        const bool old_tile = !SWA && (kt + kc - 1 <= qp_first - kInkRelExtent);
+        if (!old_tile) {
+            const int rr = warp * 4 + grp;
+            const int mrow = m_first + rr;
+            const int mrow_c = min(mrow, M - 1);
+            const int rq_r = q_pos[mrow_c];
+            const float* rtr = rel_table + ((size_t)mrow_c * kInkHeads + h0) * (kInkRelExtent + 1);
+            const bool rowok = mrow < M;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int kl = sub + 8 * t;
+                if (kl < kc) {
+                    const int kp = kt + kl;
+                    const int dist = rq_r - kp;
+                    float b0 = -1e30f, b1 = -1e30f, b2 = -1e30f, validf = 0.0f;
+                    if (rowok && dist >= 0 && (!SWA || dist < kInkSwaWin)) {
+                        validf = 1.0f;
+                        if (!SWA && dist >= kInkRelExtent) {
+                            b0 = rtr[0 * (kInkRelExtent + 1) + kInkRelExtent];
+                            b1 = rtr[1 * (kInkRelExtent + 1) + kInkRelExtent];
+                            b2 = rtr[2 * (kInkRelExtent + 1) + kInkRelExtent];
+                        } else {
+                            b0 = rtr[0 * (kInkRelExtent + 1) + dist];
+                            b1 = rtr[1 * (kInkRelExtent + 1) + dist];
+                            b2 = rtr[2 * (kInkRelExtent + 1) + dist];
+                        }
+                    }
+                    sm_b[warp][kl][grp] = make_float4(b0, b1, b2, validf);
+                }
+            }
+        }
+        __syncthreads();
+        float mtile[3] = {-1e30f, -1e30f, -1e30f};
+        if (old_tile) {
+            for (int kl = 0; kl < kc; ++kl) {
+                const uint4 ka = *reinterpret_cast<const uint4*>(&sm_k[kl][0][sub][0]);
+                const uint4 kb = *reinterpret_cast<const uint4*>(&sm_k[kl][1][sub][0]);
+                float4 kq[4];
+                {
+                    const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&ka.x));
+                    const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&ka.y));
+                    const float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(&ka.z));
+                    const float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(&ka.w));
+                    const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&kb.x));
+                    const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&kb.y));
+                    const float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(&kb.z));
+                    const float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(&kb.w));
+                    kq[0] = make_float4(a0.x, a0.y, a1.x, a1.y);
+                    kq[1] = make_float4(a2.x, a2.y, a3.x, a3.y);
+                    kq[2] = make_float4(b0.x, b0.y, b1.x, b1.y);
+                    kq[3] = make_float4(b2.x, b2.y, b3.x, b3.y);
+                }
+                float dot[3];
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    const float p0 = ink_pf_dot4(qv[r][0], kq[0]);
+                    const float p1 = ink_pf_dot4(qv[r][2], kq[2]);
+                    const float p2 = ink_pf_dot4(qv[r][1], kq[1]);
+                    const float p3 = ink_pf_dot4(qv[r][3], kq[3]);
+                    dot[r] = ink_pf_warp_sum_qtr(__fadd_rn(__fadd_rn(p0, p1), __fadd_rn(p2, p3)));
+                }
+                float sct[3];
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    sct[r] = __fmaf_rn(dot[r], scale, rz[r]);
+                    mtile[r] = fmaxf(mtile[r], sct[r]);
+                }
+                if (sub == 0) sm_s[warp][kl][grp] = make_float4(sct[0], sct[1], sct[2], 0.0f);
+            }
+        } else {
+            for (int kl = 0; kl < kc; ++kl) {
+                const uint4 ka = *reinterpret_cast<const uint4*>(&sm_k[kl][0][sub][0]);
+                const uint4 kb = *reinterpret_cast<const uint4*>(&sm_k[kl][1][sub][0]);
+                float4 kq[4];
+                {
+                    const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&ka.x));
+                    const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&ka.y));
+                    const float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(&ka.z));
+                    const float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(&ka.w));
+                    const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&kb.x));
+                    const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&kb.y));
+                    const float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(&kb.z));
+                    const float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(&kb.w));
+                    kq[0] = make_float4(a0.x, a0.y, a1.x, a1.y);
+                    kq[1] = make_float4(a2.x, a2.y, a3.x, a3.y);
+                    kq[2] = make_float4(b0.x, b0.y, b1.x, b1.y);
+                    kq[3] = make_float4(b2.x, b2.y, b3.x, b3.y);
+                }
+                float dot[3];
+#pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    const float p0 = ink_pf_dot4(qv[r][0], kq[0]);
+                    const float p1 = ink_pf_dot4(qv[r][2], kq[2]);
+                    const float p2 = ink_pf_dot4(qv[r][1], kq[1]);
+                    const float p3 = ink_pf_dot4(qv[r][3], kq[3]);
+                    dot[r] = ink_pf_warp_sum_qtr(__fadd_rn(__fadd_rn(p0, p1), __fadd_rn(p2, p3)));
+                }
+                const float4 b4 = sm_b[warp][kl][grp];
+                const bool valid = b4.w > 0.5f;
+                float sct[3];
+                sct[0] = valid ? __fmaf_rn(dot[0], scale, b4.x) : -1e30f;
+                sct[1] = valid ? __fmaf_rn(dot[1], scale, b4.y) : -1e30f;
+                sct[2] = valid ? __fmaf_rn(dot[2], scale, b4.z) : -1e30f;
+                mtile[0] = fmaxf(mtile[0], sct[0]);
+                mtile[1] = fmaxf(mtile[1], sct[1]);
+                mtile[2] = fmaxf(mtile[2], sct[2]);
+                if (sub == 0) sm_s[warp][kl][grp] = make_float4(sct[0], sct[1], sct[2], 0.0f);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const float m_new = fmaxf(mw[r], mtile[r]);
+            const float alpha = __expf(mw[r] - m_new);
+            lw[r] = lw[r] * alpha;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                av[r][g].x = av[r][g].x * alpha;
+                av[r][g].y = av[r][g].y * alpha;
+                av[r][g].z = av[r][g].z * alpha;
+                av[r][g].w = av[r][g].w * alpha;
+            }
+            mw[r] = m_new;
+        }
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int kl = sub + 8 * t;
+            if (kl < kc) {
+                const float4 s = sm_s[warp][kl][grp];
+                const float p0 = __expf(s.x - mw[0]);
+                const float p1 = __expf(s.y - mw[1]);
+                const float p2 = __expf(s.z - mw[2]);
+                sm_s[warp][kl][grp] = make_float4(p0, p1, p2, 0.0f);
+            }
+        }
+        __syncthreads();
+        for (int kl = 0; kl < kc; ++kl) {
+            const uint4 va = *reinterpret_cast<const uint4*>(&sm_v[kl][0][sub][0]);
+            const uint4 vb = *reinterpret_cast<const uint4*>(&sm_v[kl][1][sub][0]);
+            float4 vq[4];
+            {
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&va.x));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&va.y));
+                const float2 a2 = __half22float2(*reinterpret_cast<const __half2*>(&va.z));
+                const float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(&va.w));
+                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&vb.x));
+                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&vb.y));
+                const float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(&vb.z));
+                const float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(&vb.w));
+                vq[0] = make_float4(a0.x, a0.y, a1.x, a1.y);
+                vq[1] = make_float4(a2.x, a2.y, a3.x, a3.y);
+                vq[2] = make_float4(b0.x, b0.y, b1.x, b1.y);
+                vq[3] = make_float4(b2.x, b2.y, b3.x, b3.y);
+            }
+            const float4 pp = sm_s[warp][kl][grp];
+            const float pv[3] = {pp.x, pp.y, pp.z};
+#pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                const float p = pv[r];
+                lw[r] += p;
+#pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    av[r][g].x = __fmaf_rn(p, vq[g].x, av[r][g].x);
+                    av[r][g].y = __fmaf_rn(p, vq[g].y, av[r][g].y);
+                    av[r][g].z = __fmaf_rn(p, vq[g].z, av[r][g].z);
+                    av[r][g].w = __fmaf_rn(p, vq[g].w, av[r][g].w);
+                }
+            }
+        }
+        if constexpr (SWA) {
+            ring0 += BK;
+            if (ring0 >= cap) ring0 -= cap;
+        }
+    }
+    if (row < M) {
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const float inv = 1.0f / lw[r];
+            const size_t ob = ((size_t)row * kInkHeads + h0 + r) * kInkHeadDim;
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                float4 o = make_float4(av[r][g].x * inv, av[r][g].y * inv, av[r][g].z * inv, av[r][g].w * inv);
+                if (gate_attn) {
+                    const float4 gv = *(const float4*)(gate_attn + ob + units[g] * 4);
+                    o.x *= 1.0f / (1.0f + __expf(-gv.x));
+                    o.y *= 1.0f / (1.0f + __expf(-gv.y));
+                    o.z *= 1.0f / (1.0f + __expf(-gv.z));
+                    o.w *= 1.0f / (1.0f + __expf(-gv.w));
+                }
+                *(float4*)(out + ob + units[g] * 4) = o;
+            }
+        }
+    }
+}
+
+inline void ink_launch_flash_gqa_pf_tile(
+    cudaStream_t st, const float* q, const float* rel_table, const float* sinks, const float* gate_attn,
+    const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos, float* out, int M) {
+    const dim3 gr((M + 15) / 16, kInkKVHeads);
+    const bool swa = kv.is_swa;
+#define INK_PFTILE_CASE(FMT_)                                                                                       \
+    if (swa) k_ink_flash_gqa_pf_tile<FMT_, true><<<gr, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M); \
+    else     k_ink_flash_gqa_pf_tile<FMT_, false><<<gr, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M);
+    switch (kv.kv_fmt) {
+        case 0: INK_PFTILE_CASE(0) break;
+        case 1: INK_PFTILE_CASE(1) break;
+        case 2: INK_PFTILE_CASE(2) break;
+        default: INK_PFTILE_CASE(3) break;
+    }
+#undef INK_PFTILE_CASE
 }
 
 // ============================================================================

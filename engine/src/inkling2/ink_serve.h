@@ -274,6 +274,35 @@ inline bool detect_repetition_loop(const std::vector<int32_t>& gen_ids) noexcept
     return false;
 }
 
+// Prompt lookup drafting (Scream-P100 port): longest suffix n-gram (suffix lengths 3..16, at most 65536 tokens back) of the
+// committed request history found earlier, copying the tokens that followed that earlier occurrence.  Pure host bookkeeping.
+inline int ink_prompt_lookup_drafts(const std::vector<int32_t>& h, int32_t* out, int k, int* matched) {
+    constexpr int kScan = 1 << 16;
+    constexpr int kNMax = 16;
+    constexpr int kNMin = 3;
+    if (matched) *matched = 0;
+    const int n = static_cast<int>(h.size());
+    if (k <= 0 || n < 4) return 0;
+    const int lo = std::max(0, n - kScan);
+    const int32_t last = h[static_cast<size_t>(n - 1)];
+    int best = 0, at = -1;
+    for (int e = n - 2; e >= lo; --e) {
+        if (h[static_cast<size_t>(e)] != last) continue;
+        int m = 1;
+        while (m < kNMax && e - m >= 0 && h[static_cast<size_t>(e - m)] == h[static_cast<size_t>(n - 1 - m)]) ++m;
+        if (m > best) {
+            best = m;
+            at = e;
+            if (best == kNMax) break;
+        }
+    }
+    if (matched) *matched = best;
+    if (best < kNMin || at < 0) return 0;
+    int out_n = 0;
+    for (int j = at + 1; j < n && out_n < k; ++j) out[out_n++] = h[static_cast<size_t>(j)];
+    return out_n;
+}
+
 struct ParsedGen {
     std::string cmd;      // GEN, BGEN, GENERATE
     int slot = 0;         // for BGEN <slot> ...
@@ -462,6 +491,9 @@ private:
     std::_Exit(rc);
 }
 
+constexpr int kSpecPlannerWindow = 12;   // recent DSpark decode steps in the cost planner's rolling window
+constexpr int kSpecPlannerCalibAfter = 6; // DSpark steps run first: a prompt lookup match (repeat text) cancels calibration
+
 struct ActiveReq {
     bool active = false;
     bool is_solo = false;       // GEN vs BGEN / GENERATE
@@ -503,6 +535,24 @@ struct ActiveReq {
     int gov_win_steps = 0;     // speculative steps in the current window
     int gov_win_emit = 0;      // tokens those steps produced
     double gov_gain = -1.0;    // smoothed gain of the last windows (< 0: none yet)
+    // Prompt lookup drafting (single-slot greedy GEN): cap follows the last lookup window, 4 at first, doubles after full acceptance
+    int lookup_dcur = 4;
+    int lookup_steps = 0;
+    int lookup_matched = 0;
+    int lookup_drafted = 0;
+    int lookup_accepted = 0;
+    // STRATA_INK_SPEC_PLANNER: per-request measured DSpark cost gate (greedy single-slot GEN/GENERATE)
+    bool planner_on = false;
+    bool planner_dspark_off = false;   // latched off for the rest of this request
+    int planner_calib_left = 0;        // plain decode steps left to seed the plain-step estimate
+    int planner_calib_n = 0;
+    double planner_calib_sum = 0.0;
+    int planner_dspark_steps = 0;      // DSpark-drafted steps measured (lookup steps excluded)
+    int planner_bad_streak = 0;        // consecutive window checks above the slow margin
+    int planner_win_i = 0, planner_win_n = 0;
+    double planner_win_ms[kSpecPlannerWindow] = {};
+    int planner_win_tok[kSpecPlannerWindow] = {};
+    double planner_dspark_mpt = 0.0;   // latest rolling DSpark path ms/emitted token
 };
 
 struct ServeConfig {
@@ -532,6 +582,9 @@ inline int prompt_ckpt_position(const std::vector<int32_t>& ids, int64_t tail_ro
     return at;
 }
 
+constexpr int kLookupAbsMaxCap = 15;     // verify M = drafts + 1 <= 16
+constexpr int kLookupDefaultMaxCap = 15; // STRATA_INK_LOOKUP_MAXDRAFT overrides (clamped 1..15)
+
 inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& backend) {
     const InkCfg& c = mf.m.c;
     const int V = c.vocab_unpadded;
@@ -558,6 +611,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // steps: the smoothed tokens per step / (spec step ms / plain step ms) below 0.93 turns drafting off for 40 plain steps, then it probes again. The plain step
     // time is measured on the first 4 decode steps of the first request and refreshed by every plain step after that.
     const bool spec_adapt = (spec_env && std::string(spec_env) == "adapt") || cfg.bopts.spec_adapt;
+    // STRATA_INK_PROMPT_LOOKUP=0 turns off prompt lookup drafting (default on for single-slot greedy GEN).
+    const bool prompt_lookup = [] {
+        const char* e = std::getenv("STRATA_INK_PROMPT_LOOKUP");
+        return !(e && e[0] == '0');
+    }();
+    constexpr int kLookupMinMatch = 6;   // a suffix match shorter than this leaves the step to the drafter
+    const int lookup_max_cap = [] {
+        const char* e = std::getenv("STRATA_INK_LOOKUP_MAXDRAFT");
+        const int v = (e && *e) ? std::atoi(e) : kLookupDefaultMaxCap;
+        return std::max(1, std::min(kLookupAbsMaxCap, v));
+    }();
     double gov_t_plain = 0.0, gov_t_spec = 0.0;
     // one speculative step (the greedy tree step or the sampled block step) took `ms` and produced `n_emit` tokens
     auto gov_step = [&](ActiveReq& rq, int n_emit, double ms) {
@@ -571,6 +635,56 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (rq.gov_gain < 0.93) { rq.gov_plain_left = 40; rq.gov_gain = -1.0; }
             rq.gov_win_steps = 0;
             rq.gov_win_emit = 0;
+        }
+    };
+    // STRATA_INK_SPEC_PLANNER=0 turns off the measured DSpark cost gate (default on for greedy single-slot GEN/GENERATE).
+    // It seeds the plain-step cost with 4 plain decode steps (first discarded) when no estimate exists yet, then compares the
+    // rolling DSpark-only step cost (ms / emitted token, lookup-drafted steps left out) against plain * (1 + margin): a draft path
+    // slower by that margin after >= min DSpark steps latches DSpark off for the rest of the request. Prompt lookup stays on.
+    const bool spec_planner = [] {
+        const char* e = std::getenv("STRATA_INK_SPEC_PLANNER");
+        return !(e && e[0] == '0');
+    }();
+    const double spec_planner_margin = [] {
+        const char* e = std::getenv("STRATA_INK_SPEC_PLANNER_MARGIN");
+        if (!e || !*e) return 0.05;
+        char* end = nullptr;
+        const double v = std::strtod(e, &end);
+        return (end && *end == '\0' && v >= 0.0 && v <= 1.0) ? v : 0.05;
+    }();
+    const int spec_planner_min_steps = [] {
+        const char* e = std::getenv("STRATA_INK_SPEC_PLANNER_STEPS");
+        if (!e || !*e) return 8;
+        char* end = nullptr;
+        const long v = std::strtol(e, &end, 10);
+        return (end && *end == '\0' && v >= 1) ? (int)std::min<long>(kSpecPlannerWindow, v) : 8;
+    }();
+    const bool planner_dbg = std::getenv("STRATA_INK_SPEC_PLANNER_DEBUG") != nullptr;
+    double planner_plain_ms = 0.0;   // measured plain single-token decode step ms/token
+    auto planner_note_dspark = [&](ActiveReq& rq, double ms, int emitted) {
+        if (!spec_planner || !rq.planner_on || rq.planner_dspark_off || emitted <= 0) return;
+        rq.planner_win_ms[rq.planner_win_i] = ms;
+        rq.planner_win_tok[rq.planner_win_i] = emitted;
+        rq.planner_win_i = (rq.planner_win_i + 1) % kSpecPlannerWindow;
+        if (rq.planner_win_n < kSpecPlannerWindow) ++rq.planner_win_n;
+        ++rq.planner_dspark_steps;
+        double sm = 0.0;
+        long st = 0;
+        for (int i = 0; i < rq.planner_win_n; ++i) { sm += rq.planner_win_ms[i]; st += rq.planner_win_tok[i]; }
+        const double draft_mpt = st > 0 ? sm / (double)st : 0.0;
+        rq.planner_dspark_mpt = draft_mpt;
+        if (planner_dbg) std::fprintf(stderr, "[SpecPlanner] dspark step=%d window=%d ms=%.1f tok=%d draft=%.1fms/tok plain=%.1f calib=%d\n",
+                                      rq.planner_dspark_steps, rq.planner_win_n, ms, emitted, draft_mpt, planner_plain_ms, rq.planner_calib_left);
+        if (rq.planner_dspark_steps < spec_planner_min_steps || planner_plain_ms <= 0.0) return;
+        if (rq.max_new - rq.generated <= kSpecPlannerWindow) { rq.planner_bad_streak = 0; return; }   // end-of-reply tail: no useful latch
+        if (draft_mpt > planner_plain_ms * (1.0 + spec_planner_margin)) {
+            if (++rq.planner_bad_streak >= 2) {   // sustained: one unlucky window must not latch drafting off
+                rq.planner_dspark_off = true;
+                std::fprintf(stderr, "[SpecPlanner] disabled DSpark: draft_path=%.1fms/tok plain=%.1fms/tok steps=%d\n",
+                             draft_mpt, planner_plain_ms, rq.planner_dspark_steps);
+            }
+        } else {
+            rq.planner_bad_streak = 0;
         }
     };
 
@@ -656,6 +770,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 proto("BDONE %d %d %s %.1f read=%.1f%s", rq.slot, rq.generated, reason, dec_ms, rq.prompt_ms, dstr);
             }
         }
+        if (rq.lookup_steps > 0) {
+            fprintf(stderr, "[Lookup] steps=%d matched=%d drafted=%d acc=%d\n",
+                    rq.lookup_steps, rq.lookup_matched, rq.lookup_drafted, rq.lookup_accepted);
+        }
+        if (rq.planner_on && rq.planner_dspark_steps >= spec_planner_min_steps && !rq.planner_dspark_off) {
+            std::fprintf(stderr, "[SpecPlanner] kept DSpark: draft_path=%.1fms/tok plain=%.1fms/tok steps=%d\n",
+                         rq.planner_dspark_mpt, planner_plain_ms, rq.planner_dspark_steps);
+        }
         rq.active = false;
     };
 
@@ -674,6 +796,21 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.slot_read = pg.slot_read;
         rq.drafts_offered = 0;
         rq.drafts_accepted = 0;
+        rq.lookup_dcur = std::min(4, lookup_max_cap);
+        rq.lookup_steps = 0;
+        rq.lookup_matched = 0;
+        rq.lookup_drafted = 0;
+        rq.lookup_accepted = 0;
+        rq.planner_on = spec_planner && use_dspark && (pg.cmd == "GEN" || pg.cmd == "GENERATE") && pg.s.greedy();
+        rq.planner_dspark_off = false;
+        rq.planner_dspark_steps = 0;
+        rq.planner_bad_streak = 0;
+        rq.planner_win_i = 0;
+        rq.planner_win_n = 0;
+        rq.planner_dspark_mpt = 0.0;
+        rq.planner_calib_left = 0;
+        rq.planner_calib_n = 0;
+        rq.planner_calib_sum = 0.0;
         rq.t_start = now_s();
         rq.prompt_ms = 0.0;
         rq.decode_t0 = 0.0;
@@ -1063,11 +1200,42 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     continue;
                 }
             }
-            int32_t draft_ids[8]{};
+            int32_t draft_ids[16]{};
             std::string derr;
-            const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+            const int draft_budget = rq.max_new - rq.generated - 1;
             const double gov_b0 = now_s();
-            int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
+            int nd = 0;
+            bool lookup_drafted = false;
+            bool dspark_drafted = false;
+            if (prompt_lookup && (rq.is_solo || rq.is_ext_gen) && rq.s.greedy() && draft_budget >= 1) {
+                ++rq.lookup_steps;
+                int ml = 0;
+                const int lk = std::min(rq.lookup_dcur, draft_budget);
+                const int lnd = ink_prompt_lookup_drafts(rq.hist, draft_ids, lk, &ml);
+                if (ml >= kLookupMinMatch && lnd > 0) {
+                    nd = lnd;
+                    lookup_drafted = true;
+                    ++rq.lookup_matched;
+                    rq.lookup_drafted += nd;
+                }
+            }
+            if (nd <= 0) {
+                // A lookup match cancels any pending calibration; repeat-heavy requests keep their DSpark misses as before.
+                if (rq.planner_on && !rq.planner_dspark_off && rq.planner_calib_left > 0 && rq.lookup_matched > 0) rq.planner_calib_left = 0;
+                if (rq.planner_on && !rq.planner_dspark_off && rq.planner_calib_left == 0 && planner_plain_ms <= 0.0 &&
+                    rq.lookup_matched == 0 && rq.planner_dspark_steps >= kSpecPlannerCalibAfter) {
+                    rq.planner_calib_left = 4;
+                    rq.planner_calib_n = 0;
+                    rq.planner_calib_sum = 0.0;
+                }
+                if (rq.planner_on && !rq.planner_dspark_off && rq.planner_calib_left > 0) {
+                    // Let this step run the plain single-token path: seeds/zips the planner's plain-step cost without
+                    // blocking prompt lookup above. The plain path's step time is recorded at the bottom of the loop.
+                } else if (!rq.planner_dspark_off) {
+                    nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, std::min(7, draft_budget), draft_ids, derr);
+                    dspark_drafted = nd > 0;
+                }
+            }
             if (nd > 0) {
                 backend.snapshot_slot(rq.slot);
                 batch.clear();
@@ -1076,32 +1244,61 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 for (int i = 0; i < nd; ++i) {
                     batch.push(rq.slot, rq.cur_pos + 1 + i, draft_ids[i], true);
                 }
-                logits_buf.resize(static_cast<size_t>(nd + 1) * V);
+                const bool greedy_verify = rq.s.greedy() && !rq.s.penalties();
+                std::vector<int32_t> argmax_ids;
+                std::vector<int> argmax_fin;
                 std::string ferr;
-                if (!backend.forward_batch(batch, logits_buf.data(), nullptr, ferr)) {
-                    proto("ERR fatal GPU error: %s", ferr.c_str());
-                    return 1;
+                if (greedy_verify) {
+                    argmax_ids.resize(static_cast<size_t>(nd + 1));
+                    argmax_fin.assign(static_cast<size_t>(nd + 1), 1);
+                    if (!backend.forward_batch_argmax(batch, argmax_ids.data(), argmax_fin.data(), nullptr, ferr)) {
+                        proto("ERR fatal GPU error: %s", ferr.c_str());
+                        return 1;
+                    }
+                } else {
+                    logits_buf.resize(static_cast<size_t>(nd + 1) * V);
+                    if (!backend.forward_batch(batch, logits_buf.data(), nullptr, ferr)) {
+                        proto("ERR fatal GPU error: %s", ferr.c_str());
+                        return 1;
+                    }
                 }
                 rq.drafts_offered += nd;
                 int accepted = 0;
+                int draft_hits = 0;
                 bool done = false;
                 const char* fin = nullptr;
                 for (int i = 0; i <= nd; ++i) {
-                    float* lg = logits_buf.data() + static_cast<size_t>(i) * V;
-                    if (!finite_logits(lg, V)) {
-                        // Never leave poisoned KV/ShortConv prefix cached across retries (#879)!
-                        rq.cached_prefix.clear();
-                        rq.prompt_ckpt_prefix.clear();
-                        rq.shared_prefix.clear();
-                        backend.reset_slot(rq.slot);
-                        finish_req(rq, "nonfinite");
-                        done = true;
-                        break;
-                    }
+                    int32_t tok = 0;
                     bool draft_ok = false;
-                    int32_t tok = (i < nd)
-                        ? verify_draft_logits(lg, V, rq.s, rq.hist, rq.rng, draft_ids[i], draft_ok)
-                        : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
+                    if (greedy_verify) {
+                        if (!argmax_fin[static_cast<size_t>(i)]) {
+                            // Never leave poisoned KV/ShortConv prefix cached across retries (#879)!
+                            rq.cached_prefix.clear();
+                            rq.prompt_ckpt_prefix.clear();
+                            rq.shared_prefix.clear();
+                            backend.reset_slot(rq.slot);
+                            finish_req(rq, "nonfinite");
+                            done = true;
+                            break;
+                        }
+                        tok = argmax_ids[static_cast<size_t>(i)];
+                        if (i < nd) draft_ok = (tok == draft_ids[i]);
+                    } else {
+                        float* lg = logits_buf.data() + static_cast<size_t>(i) * V;
+                        if (!finite_logits(lg, V)) {
+                            // Never leave poisoned KV/ShortConv prefix cached across retries (#879)!
+                            rq.cached_prefix.clear();
+                            rq.prompt_ckpt_prefix.clear();
+                            rq.shared_prefix.clear();
+                            backend.reset_slot(rq.slot);
+                            finish_req(rq, "nonfinite");
+                            done = true;
+                            break;
+                        }
+                        tok = (i < nd)
+                            ? verify_draft_logits(lg, V, rq.s, rq.hist, rq.rng, draft_ids[i], draft_ok)
+                            : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
+                    }
                     rq.hist.push_back(tok);
                     rq.gen_ids.push_back(tok);
                     rq.cached_prefix.push_back(i == 0 ? rq.next_tok : draft_ids[i - 1]);
@@ -1116,11 +1313,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (i < nd && draft_ok) {
                         ++accepted;
                         ++rq.drafts_accepted;
+                        ++draft_hits;
                     } else {
                         rq.next_tok = tok;
                         ++accepted;
                         break;
                     }
+                }
+                if (lookup_drafted) {
+                    rq.lookup_accepted += draft_hits;
+                    if (draft_hits == nd) rq.lookup_dcur = std::min(lookup_max_cap, std::max(2, rq.lookup_dcur * 2));
+                    else rq.lookup_dcur = std::min(lookup_max_cap, std::max(2, draft_hits + 1));
                 }
                 if (!done) {
                     if (accepted <= nd) {
@@ -1128,7 +1331,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         backend.rollback_slot(rq.slot, rq.cur_pos + accepted);
                     }
                     rq.cur_pos += accepted;
-                    if (spec_adapt) gov_step(rq, accepted, (now_s() - gov_b0) * 1000.0);
+                    const double step_ms = (now_s() - gov_b0) * 1000.0;
+                    if (spec_adapt) gov_step(rq, accepted, step_ms);
+                    if (dspark_drafted) planner_note_dspark(rq, step_ms, accepted);
                 } else if (fin) {
                     finish_req(rq, fin);
                 }
@@ -1322,20 +1527,31 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // no wanted slot needs its whole row (a penalty changes logits anywhere in it).  Many slots: 64 rows are 51 MB per step otherwise.
         bool use_cand = cand_ok && n_want > 0 && backend.supports_candidates();
         for (int wi = 0; use_cand && wi < n_want; ++wi) if (reqs[logit_slots[wi]].s.penalties()) use_cand = false;
+        // A one-token greedy decode only needs the argmax token and finite flag: the backend's argmax path skips the candidate row work.
+        const bool use_argmax = use_cand && batch.n_tokens == 1 && n_want == 1 &&
+                                reqs[logit_slots[0]].s.greedy() && !reqs[logit_slots[0]].s.penalties();
         std::string ferr;
         CandRows cand;
+        std::vector<int32_t> argmax_ids;
+        std::vector<int> argmax_fin;
         bool fwd_ok = true;
-        if (use_cand) {
-            fwd_ok = backend.forward_batch_cand(batch, cand, ferr);
-            if (!fwd_ok && cand.rows == 0) {   // nothing ran (no room for the candidate scratch): this and every later step takes the full-row path
-                cand_ok = false;
-                use_cand = false;
-                fwd_ok = true;
+        if (use_argmax) {
+            argmax_ids.resize(1);
+            argmax_fin.assign(1, 1);
+            fwd_ok = backend.forward_batch_argmax(batch, argmax_ids.data(), argmax_fin.data(), nullptr, ferr);
+        } else {
+            if (use_cand) {
+                fwd_ok = backend.forward_batch_cand(batch, cand, ferr);
+                if (!fwd_ok && cand.rows == 0) {   // nothing ran (no room for the candidate scratch): this and every later step takes the full-row path
+                    cand_ok = false;
+                    use_cand = false;
+                    fwd_ok = true;
+                }
             }
-        }
-        if (!use_cand) {
-            logits_buf.resize(static_cast<size_t>(std::max(1, n_want)) * V);
-            fwd_ok = backend.forward_batch(batch, n_want > 0 ? logits_buf.data() : nullptr, nullptr, ferr);
+            if (!use_cand) {
+                logits_buf.resize(static_cast<size_t>(std::max(1, n_want)) * V);
+                fwd_ok = backend.forward_batch(batch, n_want > 0 ? logits_buf.data() : nullptr, nullptr, ferr);
+            }
         }
         if (!fwd_ok) {
             // The global K/V could not grow (no room in the card, none to spill to): the engine is fine. End the requests whose positions
@@ -1405,7 +1621,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const int s = logit_slots[wi];
             auto& rq = reqs[s];
             float* lg = use_cand ? nullptr : logits_buf.data() + static_cast<size_t>(wi) * V;
-            if (use_cand ? cand.finite[static_cast<size_t>(wi)] == 0 : !finite_logits(lg, V)) {
+            const bool nonfinite = use_argmax ? argmax_fin[static_cast<size_t>(wi)] == 0
+                                              : (use_cand ? cand.finite[static_cast<size_t>(wi)] == 0 : !finite_logits(lg, V));
+            if (nonfinite) {
                 // Purge poisoned KV/ShortConv state so subsequent retries start clean (#879)!
                 rq.cached_prefix.clear();
                 rq.prompt_ckpt_prefix.clear();
@@ -1423,10 +1641,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 finish_req(rq, "length");
                 continue;
             }
-            int32_t tok = use_cand
-                ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
-                                    cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
-                : sample_logits(lg, V, rq.s, rq.hist, rq.rng);
+            int32_t tok = use_argmax ? argmax_ids[static_cast<size_t>(wi)]
+                : (use_cand
+                    ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
+                                        cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
+                    : sample_logits(lg, V, rq.s, rq.hist, rq.rng));
             rq.hist.push_back(tok);
             rq.gen_ids.push_back(tok);
             rq.next_tok = tok;
@@ -1484,16 +1703,32 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                          (t_step0 - admit_t_loop0) * 1000.0, (t_now - t_step0) * 1000.0 - step_ms - admit_ckpt_ms, (admit_t_loop0 - admit_t_end_prev) * 1000.0);
             admit_t_end_prev = t_now;
         }
-        if (spec_adapt && use_dspark && n_active == 1 && n_want == 1 && prefill_fed[sole_slot] == 0) {
+        if (use_dspark && n_active == 1 && n_want == 1 && prefill_fed[sole_slot] == 0) {
             // one plain decode step: its whole cost, forward + host sampling + output
             const double ms = (now_s() - t_step0) * 1000.0;
             auto& rg = reqs[sole_slot];
-            if (rg.gov_calib_left > 0) {
-                --rg.gov_calib_left;
-                if (rg.gov_calib_left < 3) gov_t_plain = (gov_t_plain <= 0.0) ? ms : std::min(gov_t_plain, ms);  // the first step may capture the graph
-            } else {
-                if (rg.gov_plain_left > 0) --rg.gov_plain_left;
-                gov_t_plain = (gov_t_plain <= 0.0) ? ms : 0.9 * gov_t_plain + 0.1 * ms;
+            if (spec_adapt) {
+                if (rg.gov_calib_left > 0) {
+                    --rg.gov_calib_left;
+                    if (rg.gov_calib_left < 3) gov_t_plain = (gov_t_plain <= 0.0) ? ms : std::min(gov_t_plain, ms);  // the first step may capture the graph
+                } else {
+                    if (rg.gov_plain_left > 0) --rg.gov_plain_left;
+                    gov_t_plain = (gov_t_plain <= 0.0) ? ms : 0.9 * gov_t_plain + 0.1 * ms;
+                }
+            }
+            if (spec_planner && rg.planner_on) {
+                if (rg.planner_calib_left > 0) {
+                    --rg.planner_calib_left;
+                    if (rg.planner_calib_left < 3) {   // skip the first calibration step (graph/cache warm-up)
+                        ++rg.planner_calib_n;
+                        rg.planner_calib_sum += ms;
+                        planner_plain_ms = rg.planner_calib_sum / rg.planner_calib_n;
+                    }
+                    if (planner_dbg) std::fprintf(stderr, "[SpecPlanner] plain step ms=%.1f calib_left=%d n=%d plain=%.1f\n", ms, rg.planner_calib_left, rg.planner_calib_n, planner_plain_ms);
+                } else {
+                    planner_plain_ms = (planner_plain_ms <= 0.0) ? ms : 0.9 * planner_plain_ms + 0.1 * ms;
+                    if (planner_dbg) std::fprintf(stderr, "[SpecPlanner] plain step ms=%.1f (ema) plain=%.1f\n", ms, planner_plain_ms);
+                }
             }
         }
     }

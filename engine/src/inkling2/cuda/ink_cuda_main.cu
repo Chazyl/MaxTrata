@@ -136,6 +136,7 @@ int main(int argc, char** argv) {
 
     InkCudaRunner runner(model);
     runner.use_cuda_graph = use_graph;
+    runner.prof_auto_m1 = false;   // --prof prints its own full-window DECODE-M1 line below
     runner.init(parallel, max_ctx, chunk, kvd);
 
     InkDSpark dspark(runner);

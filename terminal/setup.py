@@ -11091,7 +11091,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     use_ink_ls = "--layer-split" in mgpu_flags
     if len(ink_gpus) >= 2:
         vram_gib = sum(effective_vram_gb(g) for g in ink_gpus)
-        mode_desc = "pipeline layer-split" if use_ink_ls else "dual-GPU expert parallelism"
+        mode_desc = "pipeline layer-split" if use_ink_ls else (
+            f"expert-parallel across {len(ink_gpus)} GPUs" if len(ink_gpus) > 2 else "dual-GPU expert parallelism")
         ok("GPUs: " + " + ".join(gpu_name(c) for c in ink_gpus) + f" ({mode_desc})")
         if use_ink_ls and is_cuda_ink and str(getattr(a, "drafter", None) or "").strip().lower() != "off":
             warn("Drafting does not run yet when the layers are split across several NVIDIA cards, so it decodes without it (#6741). "

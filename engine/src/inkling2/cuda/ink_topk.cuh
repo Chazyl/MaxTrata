@@ -34,10 +34,11 @@ __device__ __forceinline__ uint64_t ink_topk_key(float v, int idx) {
 }
 
 // Bitonic sort of kTopkSortN keys in shared memory, largest first.
-__device__ __forceinline__ void ink_topk_sort2048(uint64_t* a) {
+template <int NT>
+__device__ __forceinline__ void ink_topk_sort2048_t(uint64_t* a) {
     for (int k = 2; k <= kTopkSortN; k <<= 1) {
         for (int j = k >> 1; j > 0; j >>= 1) {
-            for (int i = threadIdx.x; i < kTopkSortN; i += kTopkThreads) {
+            for (int i = threadIdx.x; i < kTopkSortN; i += NT) {
                 const int ixj = i ^ j;
                 if (ixj > i) {
                     const uint64_t x = a[i], y = a[ixj];
@@ -49,6 +50,7 @@ __device__ __forceinline__ void ink_topk_sort2048(uint64_t* a) {
         }
     }
 }
+__device__ __forceinline__ void ink_topk_sort2048(uint64_t* a) { ink_topk_sort2048_t<kTopkThreads>(a); }
 
 // pass 1: rows [nrows, V] row-major -> out[(row * kTopkSlices + slice) * 128 ..), fin[row] &= every 67th logit finite
 __global__ void __launch_bounds__(kTopkThreads) k_ink_topk_pass1(const float* __restrict__ logits, int V,

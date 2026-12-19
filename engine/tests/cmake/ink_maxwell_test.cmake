@@ -1,0 +1,66 @@
+# Configure-only check (no compiler, no GPU): the pure STRATA_INK_MAXWELL predicates. Run as
+#   cmake -P engine/tests/cmake/ink_maxwell_test.cmake
+# The live configure exercises the same predicates through
+# engine/cmake/strata_maxwell.cmake's validate-and-normalize wrapper.
+get_filename_component(_here "${CMAKE_CURRENT_LIST_DIR}" ABSOLUTE)
+include("${_here}/../../cmake/strata_maxwell.cmake")
+
+function(expect_true label actual)
+  if("${actual}" STREQUAL "TRUE")
+    message(STATUS "ok   ${label}")
+  else()
+    message(SEND_ERROR "FAIL ${label}: got [${actual}], expected TRUE")
+  endif()
+endfunction()
+
+function(expect_false label actual)
+  if("${actual}" STREQUAL "FALSE")
+    message(STATUS "ok   ${label}")
+  else()
+    message(SEND_ERROR "FAIL ${label}: got [${actual}], expected FALSE")
+  endif()
+endfunction()
+
+# platform: Linux x86-64 only
+strata_maxwell_platform_supported(_v Linux x86_64)
+expect_true("platform Linux/x86_64" "${_v}")
+strata_maxwell_platform_supported(_v Linux AMD64)
+expect_true("platform Linux/AMD64" "${_v}")
+strata_maxwell_platform_supported(_v Darwin x86_64)
+expect_false("platform Darwin/x86_64" "${_v}")
+strata_maxwell_platform_supported(_v Linux aarch64)
+expect_false("platform Linux/aarch64" "${_v}")
+strata_maxwell_platform_supported(_v Linux arm64)
+expect_false("platform Linux/arm64" "${_v}")
+
+# architectures: exactly 52 or 52-real
+strata_maxwell_arch_value_supported(_v 52)
+expect_true("arch 52" "${_v}")
+strata_maxwell_arch_value_supported(_v 52-real)
+expect_true("arch 52-real" "${_v}")
+strata_maxwell_arch_value_supported(_v 75)
+expect_false("arch 75" "${_v}")
+strata_maxwell_arch_value_supported(_v "52;75")
+expect_false("arch 52;75" "${_v}")
+strata_maxwell_arch_value_supported(_v 52-virtual)
+expect_false("arch 52-virtual" "${_v}")
+strata_maxwell_arch_value_supported(_v native)
+expect_false("arch native" "${_v}")
+strata_maxwell_arch_value_supported(_v all)
+expect_false("arch all" "${_v}")
+strata_maxwell_arch_value_supported(_v all-major)
+expect_false("arch all-major" "${_v}")
+strata_maxwell_arch_value_supported(_v sm_52)
+expect_false("arch sm_52" "${_v}")
+
+# CUDA toolkit: 12.8 <= version < 13.0
+strata_maxwell_cuda_version_supported(_v 12.7)
+expect_false("CUDA 12.7" "${_v}")
+strata_maxwell_cuda_version_supported(_v 12.8)
+expect_true("CUDA 12.8" "${_v}")
+strata_maxwell_cuda_version_supported(_v 12.8.61)
+expect_true("CUDA 12.8.61" "${_v}")
+strata_maxwell_cuda_version_supported(_v 12.9)
+expect_true("CUDA 12.9" "${_v}")
+strata_maxwell_cuda_version_supported(_v 13.0)
+expect_false("CUDA 13.0" "${_v}")

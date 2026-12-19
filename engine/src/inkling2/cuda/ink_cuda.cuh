@@ -32,6 +32,17 @@
 #include "strata/core/device_error_exit.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 
+// Maxwell (sm_52) has no tensor cores and no TF32 compute path, so its build
+// forces the default GEMM algorithm and plain f32 compute. Upstream keeps the
+// original tensor-op / TF32 tokens byte-identical.
+#if defined(STRATA_INK_MAXWELL)
+#define INK_CUBLAS_GEMM_ALGO CUBLAS_GEMM_DEFAULT
+#define INK_CUBLAS_FAST_TF32 CUBLAS_COMPUTE_32F
+#else
+#define INK_CUBLAS_GEMM_ALGO CUBLAS_GEMM_DEFAULT_TENSOR_OP
+#define INK_CUBLAS_FAST_TF32 CUBLAS_COMPUTE_32F_FAST_TF32
+#endif
+
 #define INK_CK(call)                                                                                                  \
     do {                                                                                                              \
         cudaError_t _e = (call);                                                                                      \
@@ -192,7 +203,11 @@ constexpr int kInkVocabUnpad  = 200058;
 constexpr int kInkDsparkLayers = 3;
 constexpr int kInkDsparkBlock  = 8;
 constexpr int kInkMaxTree      = 32;
+#if defined(STRATA_INK_MAXWELL)
+constexpr int kInkMaxTreeDepth = 16;  // Maxwell: linear lookup verify chains up to M=16 (depth 0..15)
+#else
 constexpr int kInkMaxTreeDepth = 8;  // root (depth 0) + up to 7 draft steps = 8 ancestors max! (the shipped table; deeper trees use the 32 x 32 table, kInkDeepTreeDepth)
+#endif
 constexpr int kInkDeepTreeDepth = 24; // root + up to 23 draft/PLD steps in the deep verify tree (d_tree_anc32), RTX 50 fast mode only
 constexpr int kInkDsparkInter  = 9216;
 constexpr int kInkMarkovRank   = 256;
@@ -253,6 +268,15 @@ __host__ __device__ constexpr float ink_sk_half(int fmt) {
         default:       return 0.0f;
     }
 }
+__host__ __device__ constexpr bool ink_sk_code(int fmt) {
+    return fmt == FMT_S1_5 || fmt == FMT_S2_K || fmt == FMT_S3_K || fmt == FMT_S4_K ||
+           fmt == FMT_S5_K || fmt == FMT_S6_K || fmt == FMT_S8_K;
+}
+__host__ __device__ constexpr size_t ink_sk_raw_body_bytes(int gu, int dn) {
+    return (size_t)kInkInter * 2u + (size_t)(2 * kInkInter) * 9u * ink_sb_bytes(gu) +
+           (size_t)kInkInter * 9u * ink_sb_bytes(dn);
+}
+inline bool g_ink_sk_padded = false;
 
 __host__ __device__ inline int ink_visit_phys(int visit) {
     if (visit < kInkCoreStart) return visit;
@@ -348,20 +372,26 @@ __device__ __forceinline__ float e4m3_to_f32_compute(uint8_t c) {
     return __uint_as_float(sgn | ((exp + 120u) << 23) | (man << 20));
 }
 
+// E4M3FN byte -> FP16 bit pattern with integer ops only (no I2F, which is quarter-rate on Maxwell).
+// Every E4M3 value is exactly representable in FP16.  mag == 0x7F (NaN in E4M3FN) maps to +0.0f like the
+// old formula; subnormals (mag < 8) normalize through __clz; normal half exponent is e4m3_exp + 8.
+__device__ __forceinline__ uint16_t e4m3_to_f16_bits(uint8_t c) {
+    const uint32_t sgn = ((uint32_t)c & 0x80u) << 8;
+    const uint32_t mag = (uint32_t)c & 0x7Fu;
+    uint32_t bits = (mag << 7) + 0x2000u;
+    const int k = 31 - (int)__clz(mag);
+    const uint32_t sub = mag ? (((uint32_t)(k + 6) << 10) | ((mag << (10 - k)) & 0x3FFu)) : 0u;
+    bits = (mag < 8u) ? sub : bits;
+    bits = (mag == 0x7Fu) ? 0u : (sgn | bits);
+    return (uint16_t)bits;
+}
+
 __device__ __forceinline__ float e4m3_to_f32(uint8_t c) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     const __half_raw hr = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)c, __NV_E4M3);
     return __half2float(__half(hr));
 #else
-    // Branchless bit-math (~4 ALU ops, ZERO divergent branches on Volta/Turing/Ampere/Pascal!)
-    const uint32_t sgn = ((uint32_t)c & 0x80u) << 24;
-    const uint32_t mag = (uint32_t)c & 0x7Fu;
-    const uint32_t exp = mag >> 3;
-    const uint32_t man = mag & 7u;
-    const float norm = __uint_as_float(sgn | ((exp + 120u) << 23) | (man << 20));
-    const float subn = __uint_as_float(sgn | __float_as_uint((float)man * (1.0f / 512.0f)));
-    float res = (exp == 0u) ? subn : norm;
-    return (mag == 0x7Fu) ? 0.0f : res;
+    return __half2float(__ushort_as_half(e4m3_to_f16_bits(c)));
 #endif
 }
 #endif
@@ -372,7 +402,39 @@ __device__ __forceinline__ float2 e4m3x2_to_f32x2(uint16_t pair) {
     const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)pair, __NV_E4M3);
     return __half22float2(__half2(hr));
 #else
-    return make_float2(e4m3_to_f32((uint8_t)(pair & 0xFFu)), e4m3_to_f32((uint8_t)(pair >> 8)));
+    const __half2 h2 = __halves2half2(__ushort_as_half(e4m3_to_f16_bits((uint8_t)(pair & 0xFFu))),
+                                      __ushort_as_half(e4m3_to_f16_bits((uint8_t)(pair >> 8))));
+    return __half22float2(h2);
+#endif
+}
+
+__device__ __noinline__ float4 e4m3x4_to_f32x4_slow(uint32_t w) {
+    return make_float4(e4m3_to_f32((uint8_t)w), e4m3_to_f32((uint8_t)(w >> 8)),
+                       e4m3_to_f32((uint8_t)(w >> 16)), e4m3_to_f32((uint8_t)(w >> 24)));
+}
+
+// Fast 4x E4M3FN bytes (lo byte = elem 0) -> float4.  All-normal fast path uses integer bit
+// construction (no per-byte clz/normalize); subnormal/zero/NaN bytes fall back to the exact scalar path.
+__device__ __forceinline__ float4 e4m3x4_to_f32x4(uint32_t w) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 890)
+    const uint32_t mag = w & 0x7f7f7f7fu;
+    const uint32_t y = mag + 0x78787878u;                 // high bit set iff mag >= 8 (0x7f too)
+    const uint32_t n = mag ^ 0x7f7f7f7fu;                 // zero byte iff mag == 0x7f
+    if (((~y) | ((n - 0x01010101u) & ~n)) & 0x80808080u)
+        return e4m3x4_to_f32x4_slow(w);
+    uint32_t f0 = ((w & 0x0000007fu) << 20) + 0x3C000000u;
+    uint32_t f1 = ((w & 0x00007f00u) << 12) + 0x3C000000u;
+    uint32_t f2 = ((w & 0x007f0000u) << 4)  + 0x3C000000u;
+    uint32_t f3 = ((w & 0x7f000000u) >> 4)  + 0x3C000000u;
+    f0 |= (w << 24) & 0x80000000u;
+    f1 |= (w << 16) & 0x80000000u;
+    f2 |= (w << 8)  & 0x80000000u;
+    f3 |= w & 0x80000000u;
+    return make_float4(__uint_as_float(f0), __uint_as_float(f1), __uint_as_float(f2), __uint_as_float(f3));
+#else
+    const float2 lo = e4m3x2_to_f32x2((uint16_t)(w & 0xFFFFu));
+    const float2 hi = e4m3x2_to_f32x2((uint16_t)(w >> 16));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
 #endif
 }
 
@@ -393,11 +455,32 @@ __device__ __forceinline__ float situ_f32(float g, float u) {
     return ga * ua;
 }
 
+// Double atomic add: native only from sm_60; sm_52 (Maxwell) has no double atomic, so emulate with a 64-bit CAS loop.
+__device__ __forceinline__ void atomic_add_f64(double* addr, double val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+    atomicAdd(addr, val);
+#else
+    unsigned long long* a = reinterpret_cast<unsigned long long*>(addr);
+    unsigned long long assumed = *a, old;
+    do {
+        old = assumed;
+        assumed = atomicCAS(a, old, __double_as_longlong(val + __longlong_as_double(old)));
+    } while (assumed != old);
+#endif
+}
+
 // Hardware dp4a (SASS IDP.4A.S8.S8) exists on sm_61 (Pascal GP102/104/106), sm_70 (Volta: measured on a V100, cuobjdump shows IDP.4A and __dp4a runs 2.1x faster than the four-multiply form) and
-// sm_75+ (Turing..Blackwell). Only sm_60 (P100) has none: there the exact integer emulation below runs.
+// sm_75+ (Turing..Blackwell). Maxwell (sm_52) and sm_60 (P100) have none: the exact PTX vmad byte-select emulation runs there.
 __device__ __forceinline__ int32_t dp4a_i8(uint32_t a, uint32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && !defined(STRATA_INK_MAXWELL)
     return __dp4a((int)a, (int)b, c);
+#elif defined(__CUDA_ARCH__)
+    int32_t r = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;" : "+r"(r) : "r"(a), "r"(b));
+    return r;
 #else
     const int32_t a0 = (int32_t)(int8_t)(a),        b0 = (int32_t)(int8_t)(b);
     const int32_t a1 = (int32_t)(int8_t)(a >> 8),   b1 = (int32_t)(int8_t)(b >> 8);
@@ -405,6 +488,28 @@ __device__ __forceinline__ int32_t dp4a_i8(uint32_t a, uint32_t b, int32_t c) {
     const int32_t a3 = (int32_t)(int8_t)(a >> 24),  b3 = (int32_t)(int8_t)(b >> 24);
     return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
 #endif
+}
+
+// Signed/unsigned 4 bytes as 4 floats without I2F (quarter rate on Maxwell): each byte goes into the mantissa of
+// 2^23 (PRMT) and 2^23 plus the offset comes off (FADD); exact, the same floats as the int-to-float conversions.
+__device__ __forceinline__ float4 ink_u8x4(uint32_t u, float off) {
+    const float b = 8388608.f + off;
+    return make_float4(__int_as_float(__byte_perm(u, 0x4B000000u, 0x7650)) - b,
+                       __int_as_float(__byte_perm(u, 0x4B000000u, 0x7651)) - b,
+                       __int_as_float(__byte_perm(u, 0x4B000000u, 0x7652)) - b,
+                       __int_as_float(__byte_perm(u, 0x4B000000u, 0x7653)) - b);
+}
+__device__ __forceinline__ float4 ink_s8x4(uint32_t w) { return ink_u8x4(w ^ 0x80808080u, 128.f); }
+
+// Maxwell int8 dot via float: no DP4A on sm_52, and the int emulation above is the Q8_ROW GEMV bottleneck.
+// Bit-exact with dp4a_i8 when used as sum of <=64 int8*int8 products before the scale (all partial sums are
+// integers < 2^24, so float holds them exactly); returns the same (float)integer the caller would cast.
+__device__ __forceinline__ float dot4_i8_f32(uint32_t a, uint32_t b) {
+    const float4 fa = ink_s8x4(a), fb = ink_s8x4(b);
+    return fa.x * fb.x + fa.y * fb.y + fa.z * fb.z + fa.w * fb.w;
+}
+__device__ __forceinline__ float dot4_f32(float4 a, float4 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
 }
 
 __device__ __forceinline__ float warp_sum(float v) {

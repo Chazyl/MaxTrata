@@ -25,6 +25,13 @@ macro(strata_cuda_toolchain)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
+  # Fork-only Maxwell path: CUDA 13 dropped sm_52, so require 12.8 <= version < 13.0.
+  if(STRATA_INK_MAXWELL)
+    strata_maxwell_cuda_version_supported(_strata_maxwell_cuda_version_ok "${CUDAToolkit_VERSION}")
+    if(NOT _strata_maxwell_cuda_version_ok)
+      message(FATAL_ERROR "STRATA_INK_MAXWELL requires CUDA >=12.8,<13.0 (found ${CUDAToolkit_VERSION})")
+    endif()
+  endif()
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
   if(_strata_cuda_arch_defaulted)
     # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
@@ -50,7 +57,7 @@ macro(strata_cuda_toolchain)
     # bit-exact for the first and merely a shorter pause for the second (sm_70 has both).  Community-tested,
     # not in the ready-made engine; RTX 20/30/40/50 cards must use the release engine instead.  It needs a CUDA
     # 12.x toolkit: CUDA 13 dropped sm_60 and sm_70 (nvcc fails CMake's compiler test with "compute_70").
-    if(_base LESS 75 AND NOT STRATA_EXPERIMENTAL_SM60)
+    if(_base LESS 75 AND NOT STRATA_EXPERIMENTAL_SM60 AND NOT STRATA_INK_MAXWELL)
       message(FATAL_ERROR
         "Strata needs an NVIDIA GPU of compute capability 7.5 or newer (RTX 20 / 30 / 40 / 50 series), but "
         "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.  (A Pascal sm_60 or Volta sm_70 build is "

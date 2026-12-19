@@ -146,6 +146,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
         fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
+    use_dspark = use_dspark && backend->dspark_ready();
     const int eff_ctx = (backend->effective_max_ctx() > 0) ? backend->effective_max_ctx() : bo.max_ctx;
     if (prompt_len >= eff_ctx) {
         fprintf(stderr, "[bench] clamping prompt_len %d -> %d to fit effective max_ctx=%d\n", prompt_len, std::max(1, eff_ctx - 1), eff_ctx);
@@ -301,7 +302,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     } else {
         // The shipped decode loop. On a card whose table row asks for it (fast mode), the 128 best candidates per row come back instead of the full
         // vocab-wide logits (what --serve does; 64 rows are 51 MB a step otherwise). The backend decides, there is no environment read here.
-        const bool bench_cand = backend->prefers_candidate_rows() && backend->supports_candidates();
+        const char* bc_env = std::getenv("STRATA_INK_BENCH_CAND");
+        const bool bench_cand = backend->supports_candidates() && (backend->prefers_candidate_rows() || (bc_env && bc_env[0] == '1'));
         CandRows cand;
         for (int step = 0; step < gen_len; ++step) {
             batch.clear();
@@ -772,7 +774,8 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         b.assign(1, next);
         int pos = P;
         long steps = 0, spec_steps = 0, draft_steps = 0, single_steps = 0, drafted_sum = 0, emitted_sum = 0;
-        std::vector<float> lg9(static_cast<size_t>(V) * 9);
+        std::vector<int32_t> vids(9);
+        std::vector<int> vfin(9, 1);
         while (static_cast<int>(b.size()) < n_gen) {
             ++steps;
             const int rem = n_gen - static_cast<int>(b.size());
@@ -799,10 +802,11 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
                     batch.capture_taps = true;
                     batch.push(0, pos, next, true);
                     for (int i = 0; i < nd; ++i) batch.push(0, pos + 1 + i, draft_ids[i], true);
-                    if (!backend->forward_batch(batch, lg9.data(), nullptr, err)) { fprintf(stderr, "verify: %s\n", err.c_str()); return 1; }
+                    if (!backend->forward_batch_argmax(batch, vids.data(), vfin.data(), nullptr, err)) { fprintf(stderr, "verify: %s\n", err.c_str()); return 1; }
                     int accepted = 0;
                     for (int i = 0; i <= nd; ++i) {
-                        const int32_t tok = argmax_f32(lg9.data() + static_cast<size_t>(i) * V, V);
+                        if (!vfin[i]) { fprintf(stderr, "verify: non-finite logits\n"); return 1; }
+                        const int32_t tok = vids[i];
                         b.push_back(tok);
                         ++accepted;
                         next = tok;
@@ -853,7 +857,12 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
     }
 
     // (c) verify windows: M rows of one slot in one forward_batch against the B = 1 logits of the same positions
-    for (int M : {2, 3, 4, 8}) {
+    const bool wide_windows = [] { const char* e = std::getenv("STRATA_SPEC_CHECK_WIDE"); return e && e[0] == '1'; }();
+    std::vector<int> win_M = {2, 3, 4, 8};
+    if (wide_windows) {
+        for (int M = 9; M <= 16; ++M) win_M.push_back(M);
+    }
+    for (int M : win_M) {
         if (M > static_cast<int>(keep.size()) || M > static_cast<int>(a1.size())) continue;
         if (!prefill()) return 1;
         // keep[k] is the logits after feeding token a1[k] at position P + k (token a1[0] is fed first)
@@ -876,6 +885,26 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
         }
         printf("[spec-check] window M=%d: %d of %d rows differ from B=1 (rows:%s) max|dlogit|=%.3g\n", M, nd, M, nd ? rows.c_str() : " none", worst);
         if (nd) rc = 1;
+        if (wide_windows) {
+            if (!prefill()) return 1;
+            backend->snapshot_slot(0);
+            batch.clear();
+            batch.capture_taps = true;
+            for (int k = 0; k < M; ++k) batch.push(0, P + k, a1[k], true);
+            std::vector<int32_t> vids(M);
+            std::vector<int> vfin(M, 1);
+            if (!backend->forward_batch_argmax(batch, vids.data(), vfin.data(), nullptr, err)) {
+                fprintf(stderr, "window argmax: %s\n", err.c_str());
+                return 1;
+            }
+            int bad = 0;
+            for (int k = 0; k < M; ++k) {
+                const int ref = argmax_f32(lgm.data() + static_cast<size_t>(k) * V, V);
+                if (!vfin[k] || vids[k] != ref) ++bad;
+            }
+            printf("[spec-check] window M=%d head argmax vs full logits: %d of %d rows differ\n", M, bad, M);
+            if (bad) rc = 1;
+        }
     }
     // (d) where does a window row first leave the B = 1 values?  The trunk hidden state after visits 5, 23, 41 and 48
     // (the taps the drafter reads), 8 rows against 8 single steps
@@ -933,6 +962,8 @@ int main(int argc, char** argv) {
     ServeConfig cfg;
     cfg.version = INKLING_VERSION;
     bool mode_serve = false, mode_bench = false, mode_selfcheck = false, mode_info = false, mode_export = false;
+    bool mode_device_check = false;
+    bool mode_gpu_probe = false;
     bool verify_hash = false;
     bool vision_reader_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
@@ -960,6 +991,10 @@ int main(int argc, char** argv) {
             mode_bench = true;
         } else if (a == "--selfcheck") {
             mode_selfcheck = true;
+        } else if (a == "--device-check") {
+            mode_device_check = true;
+        } else if (a == "--gpu-probe") {
+            mode_gpu_probe = true;
         } else if (a == "--verify-hash") {
             verify_hash = true;
         } else if (a == "--kld-eval") {
@@ -1079,6 +1114,7 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--ep-split") {
             cfg.bopts.ep_split = std::atof(next().c_str());
+            cfg.bopts.ep_split_explicit = true;
         } else if (a == "--layer-split") {
             cfg.bopts.layer_split = next();
         } else if (a == "--threads") {
@@ -1112,6 +1148,7 @@ int main(int argc, char** argv) {
                    "  --info PATH [--vision VISION] [--dspark PATH]\n"
                    "  --export-tokenizer PATH OUT_DIR\n"
                    "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
+                   "  --device-check   verify the Maxwell startup device policy (exact cc 5.2, fast-mode rejection; no model needed)\n"
                    "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --kld-eval REF.bin --native PATH\n"
@@ -1127,7 +1164,7 @@ int main(int argc, char** argv) {
     // Read optional IK2_EP_SPLIT and IK2_GPUS env overrides (#6506)
     if (const char* ep_env = std::getenv("IK2_EP_SPLIT"); ep_env && *ep_env) {
         double v = std::atof(ep_env);
-        if (v > 0.0 && v < 1.0) cfg.bopts.ep_split = v;
+        if (v > 0.0 && v < 1.0) { cfg.bopts.ep_split = v; cfg.bopts.ep_split_explicit = true; }
     }
     if (cfg.bopts.gpus == 1 && cfg.bopts.gpu_ids.empty()) {
         if (const char* g_env = std::getenv("IK2_GPUS"); g_env && *g_env) {
@@ -1239,6 +1276,31 @@ int main(int argc, char** argv) {
         return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
     }
     if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark);
+
+    if (mode_gpu_probe) {
+#ifdef INKLING_ENABLE_CUDA
+        std::string perr;
+        const std::string pj = ink2::ink_cuda_gpu_probe_json(cfg.bopts, perr);
+        if (pj.empty()) { fprintf(stderr, "[gpu-probe] FAIL: %s\n", perr.c_str()); return 1; }
+        printf("%s\n", pj.c_str());
+        return 0;
+#else
+        fprintf(stderr, "[gpu-probe] requires the CUDA backend\n");
+        return 1;
+#endif
+    }
+
+    if (mode_device_check) {
+        BackendOpts dbo = cfg.bopts;
+        auto backend = make_default_backend(false, &dbo);
+        std::string derr;
+        if (backend->device_policy_check(dbo, derr)) {
+            printf("[device-check] PASS\n");
+            return 0;
+        }
+        fprintf(stderr, "[device-check] FAIL: %s\n", derr.c_str());
+        return 1;
+    }
 
     if (cfg.model_path.empty()) {
         fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");

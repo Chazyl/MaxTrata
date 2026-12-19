@@ -236,9 +236,61 @@ def fit_dspark(args: list, info: dict | None, announce: bool = True) -> tuple[li
     return out, {**info, "drafter": "none"}
 
 
+def _gpu_compute_caps() -> dict[int, int | None]:
+    """{index: compute capability x 10} for NVIDIA cards, from the hardware probe; {} when unreadable."""
+    try:
+        from strata_control import tune_machine
+        out: dict[int, int | None] = {}
+        for g in tune_machine.gpu_hardware():
+            if not isinstance(g, dict) or "index" not in g or str(g.get("vendor") or "nvidia").lower() != "nvidia":
+                continue
+            raw = g.get("compute_cap", g.get("cc"))
+            out[int(g["index"])] = raw if isinstance(raw, int) else tune_machine._compute_cap(raw)
+        return out
+    except Exception:                                   # noqa: BLE001 - a probe must not stop a start
+        return {}
+
+
+def _gpu_descriptors() -> list[dict]:
+    """Probed descriptors for all NVIDIA cards (engine-probe JSON shape); falls back to nvidia-smi rows."""
+    try:
+        from strata_control import tune_machine
+        cards = tune_machine.gpu_hardware()
+        if cards:
+            return [dict(c) for c in cards if str(c.get("vendor") or "nvidia").lower() == "nvidia"]
+        return [dict(c) for c in tune_machine.gpus() if str(c.get("vendor") or "nvidia").lower() == "nvidia"]
+    except Exception:                                   # noqa: BLE001
+        return []
+
+
+def _gpu_plan_for_cfg(cfg: dict, *, windows: bool | None = None) -> dict | None:
+    """Hardware-aware plan for the selected CUDA cards, or None when the selection cannot be read."""
+    from strata_control import gpu_plan
+    from serve.server_parts.engines import gpu_list
+    selected = gpu_list(cfg)
+    if not selected:
+        return None
+    probed = _gpu_descriptors()
+    cards = {int(g["index"]): g for g in probed if "index" in g}
+    descs = [dict(cards.get(i, {"index": i})) for i in selected]
+    if any(d.get("compute_cap") is None and d.get("arch") is None for d in descs):
+        caps = _gpu_compute_caps()
+        for d, i in zip(descs, selected):
+            if d.get("compute_cap") is None and d.get("arch") is None and i in caps:
+                d["compute_cap"] = caps[i]
+    return gpu_plan.plan_gpus(descs, windows=(sys.platform == "win32" if windows is None else windows))
+
+
+def _maxwell_gpu_selection(cfg: dict) -> bool:
+    """True when the selected CUDA cards choose expert-parallel (all same EP-capable CC, 2..4 cards).
+    Kept for callers/tests; the actual choice comes from `_gpu_plan_for_cfg`."""
+    plan = _gpu_plan_for_cfg(cfg)
+    return bool(plan and plan.get("mode") == "ep")
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """Build start args for `strata-inkling`, preserving `--parallel 1..64`, `--max-context`, `--vision`,
-    Main-first `--gpus` + `--layer-split`, and `--draft dflash2|off`."""
+    Main-first `--gpus` + Maxwell `--ep-split`/otherwise `--layer-split`, and `--draft dflash2|off`."""
     from strata_control import inkling_family, user_args
     args = list(cfg["args"])
     mine = user_args.capture(cfg)
@@ -277,14 +329,29 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if n_gpus >= 2:
         max_g = 4 if is_cuda else 2
         local_spec = _local_gpu_ordinals(n_gpus, max_g)
-        if "--gpus" not in args:
+        if is_cuda and "--gpus" in mine_flags and "--gpus" in args:
+            pass                                            # an explicit user --gpus wins
+        elif "--gpus" not in args:
             args += ["--gpus", local_spec]
         elif "--gpus" not in mine_flags:
             at = args.index("--gpus")
             if at + 1 < len(args) and "," not in str(args[at + 1]):
                 args[at + 1] = local_spec
         if is_cuda and "--layer-split" not in args and "--ep-split" not in args:
-            args += ["--layer-split", str(cfg["layer_split"]) if cfg.get("layer_split") else "auto"]
+            ls = cfg.get("layer_split")
+            plan = _gpu_plan_for_cfg(cfg)
+            if not ls or str(ls).strip().lower() == "auto":
+                if plan and plan.get("mode") == "layer_split":
+                    args += ["--layer-split", "auto"]
+                elif plan and plan.get("mode") == "ep":
+                    pass                                    # engine auto-plans EP with probed weights/placement
+                    if announce:
+                        from strata_control import gpu_plan
+                        print(f"[strata] GPU plan: {gpu_plan.explain(plan)}", flush=True)
+                else:
+                    args += ["--layer-split", "auto"]
+            else:
+                args += ["--layer-split", str(ls)]
         # Drop single-GPU expert caps when running multi-GPU unless the user explicitly pinned them in user_args.
         if "--vram-experts-gb" not in mine_flags:
             args = _strip_flag(args, "--vram-experts-gb")

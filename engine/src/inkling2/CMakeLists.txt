@@ -197,7 +197,7 @@ if(STRATA_ENABLE_CUDA)
   endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
-  if(NOT DEFINED STRATA_INK_CUDA_ARCHS OR "${STRATA_INK_CUDA_ARCHS}" STREQUAL "")
+  if((NOT DEFINED STRATA_INK_CUDA_ARCHS OR "${STRATA_INK_CUDA_ARCHS}" STREQUAL "") AND NOT STRATA_INK_MAXWELL)
     if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
       set(STRATA_INK_CUDA_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64|arm64)$")
@@ -210,6 +210,9 @@ if(STRATA_ENABLE_CUDA)
       set(STRATA_INK_CUDA_ARCHS "60;61;70;75;80;86;89")
     endif()
   endif()
+  # Omitted on the opt-in Maxwell build: the main InkCudaBackend already owns
+  # single/dual/hybrid placement, so the legacy EP plugin is redundant here.
+  if(NOT STRATA_INK_MAXWELL)
   add_library(strata_inkling_ep_cuda STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/hybrid_doorbell.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/ep_dual_gpu.cu
@@ -231,9 +234,10 @@ if(STRATA_ENABLE_CUDA)
     CUDA_RUNTIME_LIBRARY Shared
     POSITION_INDEPENDENT_CODE ON
   )
-  set_target_properties(strata-inkling PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
   target_link_libraries(strata-inkling PRIVATE strata_inkling_ep_cuda)
   target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_EP_CUDA=1)
+  endif()
+  set_target_properties(strata-inkling PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cuda/CMakeLists.txt" AND STRATA_ENABLE_CUDA)
   add_subdirectory(cuda)

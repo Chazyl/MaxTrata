@@ -11,10 +11,33 @@
 //   - Supports BOTH Block-8 linear drafting AND Tree-16 2-branch beam drafting with 100% lossless exact target verification!
 #pragma once
 
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include "ink_runner.cuh"
 #include "ink_dflash2.cuh"   // opt-in DFlash 2 drafter (STRATA_INK_DRAFTER=dflash2); every hook of it below starts with `if (df2)`
 
 namespace strata::ink {
+
+inline int ink_dspark_rows_env() {
+    const char* e = std::getenv("STRATA_INK_DSPARK_ROWS");
+#if defined(STRATA_INK_MAXWELL)
+    constexpr int kDefRows = 4;
+#else
+    constexpr int kDefRows = 8;
+#endif
+    if (!e || !*e) return kDefRows;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (!end || *end != '\0') return kDefRows;
+    return (int)std::max(2l, std::min(8l, v));
+}
+
+// Maxwell draft-only 4-bit screen switch (default on when it fits; =0 restores the q8 screen).
+inline bool ink_dspark_screen4_env() {
+    const char* e = std::getenv("STRATA_INK_DSPARK_SCREEN4");
+    return !(e && *e && std::strcmp(e, "0") == 0);
+}
 
 // ---- NeoX Half-Split RoPE (theta = 1e6) + Per-Head RMSNorm ----
 __global__ void __launch_bounds__(128) k_dspark_rmsnorm_rope(
@@ -281,17 +304,17 @@ __global__ void __launch_bounds__(256) k_dspark_quant_h_q8(
     if (tid == 0) h_sc[s] = sc;
 }
 
-// 128 threads/CTA (4 warps = 4 vocab rows), caches ALL 7 x 2304 int8 bytes in 16 KB shared memory, dp4a_i8!
+// 128 threads/CTA (4 warps = 4 vocab rows), caches up to 7 x 2304 int8 bytes in 16 KB shared memory, dp4a_i8!
 __global__ void __launch_bounds__(128) k_dspark_screen_dp4a7(
     const int8_t* __restrict__ q8,    // [V, 2304]
     const float* __restrict__ sc,     // [V]
-    const int8_t* __restrict__ h_q8,  // [7, 2304]
-    const float* __restrict__ h_sc,   // [7]
-    float* __restrict__ base_logits,  // [7, V]
-    int V) {
+    const int8_t* __restrict__ h_q8,  // [nr, 2304]
+    const float* __restrict__ h_sc,   // [nr]
+    float* __restrict__ base_logits,  // [nr, V]
+    int V, int nr) {
     __shared__ alignas(16) uint32_t s_h[7][kInkHidden / 4];  // 16,128 B!
     const int tid = threadIdx.x;
-    for (int m = 0; m < 7; ++m) {
+    for (int m = 0; m < nr; ++m) {
         const uint4* src = reinterpret_cast<const uint4*>(h_q8 + (size_t)m * kInkHidden);
         uint4* dst = reinterpret_cast<uint4*>(s_h[m]);
         for (int i = tid; i < (kInkHidden / 16); i += 128) dst[i] = src[i];
@@ -308,8 +331,7 @@ __global__ void __launch_bounds__(128) k_dspark_screen_dp4a7(
     for (int i = lane; i < (kInkHidden / 16); i += 32) {
         const uint4 v = q16[i];
         const int base = i * 4;
-#pragma unroll
-        for (int m = 0; m < 7; ++m) {
+        for (int m = 0; m < nr; ++m) {
             const uint4 hv = *reinterpret_cast<const uint4*>(s_h[m] + base);
             int32_t a = acc[m];
             a = dp4a_i8(v.x, hv.x, a);
@@ -320,8 +342,7 @@ __global__ void __launch_bounds__(128) k_dspark_screen_dp4a7(
         }
     }
     const float sc_r = sc[row];
-#pragma unroll
-    for (int m = 0; m < 7; ++m) {
+    for (int m = 0; m < nr; ++m) {
         int32_t s = acc[m];
 #pragma unroll
         for (int o = 16; o >= 1; o >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, o);
@@ -329,18 +350,239 @@ __global__ void __launch_bounds__(128) k_dspark_screen_dp4a7(
     }
 }
 
+#if defined(STRATA_INK_MAXWELL)
+// Maxwell sm_52: decode each weight int8 once to float and reuse across all 7 query rows from registers
+// (one weight pass, 7 FMAs per weight element) instead of emulated dp4a with per-row byte extraction.
+// Each warp handles ROWS_PER_WARP vocab rows; K is tiled in 128-column chunks (32 lanes x 4 bytes).
+// MR = number of active query rows (1..7); only those rows are loaded/fattened (early-stop for small draft caps).
+template <int ROWS_PER_WARP, int MR = 7, int UNROLL = (MR <= 2 ? 2 : 1)>
+__global__ void __launch_bounds__(128) k_dspark_screen_f32_7(
+    const int8_t* __restrict__ q8,    // [V, 2304]
+    const float* __restrict__ sc,     // [V]
+    const int8_t* __restrict__ h_q8,  // [MR, 2304]
+    const float* __restrict__ h_sc,   // [MR]
+    float* __restrict__ base_logits,  // [MR, V]
+    int V) {
+    static_assert(kInkHidden % 128 == 0, "K must be a multiple of the 32-lane x 4-byte tile");
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * (4 * ROWS_PER_WARP) + warp * ROWS_PER_WARP;
+    if (row0 >= V) return;
+
+    float acc[ROWS_PER_WARP][MR];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r)
+#pragma unroll
+        for (int m = 0; m < MR; ++m) acc[r][m] = 0.0f;
+    float hs[MR];
+#pragma unroll
+    for (int m = 0; m < MR; ++m) hs[m] = h_sc[m];
+
+    constexpr int NT = kInkHidden / 128;
+#pragma unroll UNROLL
+    for (int t = 0; t < NT; ++t) {
+        const int col = t * 128 + lane * 4;
+        float a[MR][4];
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            const int32_t pk = *reinterpret_cast<const int32_t*>(h_q8 + (size_t)m * kInkHidden + col);
+            a[m][0] = (float)(int8_t)(pk);
+            a[m][1] = (float)(int8_t)(pk >> 8);
+            a[m][2] = (float)(int8_t)(pk >> 16);
+            a[m][3] = (float)(int8_t)(pk >> 24);
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int row = row0 + r;
+            if (row >= V) continue;
+            const int32_t wpk = *reinterpret_cast<const int32_t*>(q8 + (size_t)row * kInkHidden + col);
+            const float w0 = (float)(int8_t)(wpk);
+            const float w1 = (float)(int8_t)(wpk >> 8);
+            const float w2 = (float)(int8_t)(wpk >> 16);
+            const float w3 = (float)(int8_t)(wpk >> 24);
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                float x = acc[r][m];
+                x = fmaf(w0, a[m][0], x);
+                x = fmaf(w1, a[m][1], x);
+                x = fmaf(w2, a[m][2], x);
+                x = fmaf(w3, a[m][3], x);
+                acc[r][m] = x;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int row = row0 + r;
+        if (row >= V) continue;
+        const float sc_r = sc[row];
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            const float s = warp_sum(acc[r][m]);
+            if (lane == 0) base_logits[(size_t)m * V + row] = s * sc_r * hs[m];
+        }
+    }
+}
+
+#if defined(STRATA_INK_MAXWELL)
+inline void launch_dspark_screen_f32(const int8_t* q8, const float* sc, const int8_t* h_q8, const float* h_sc,
+                                     float* out, int V, int nr) {
+    const int grid = (V + 15) / 16;
+    switch (nr) {
+        case 1: k_dspark_screen_f32_7<4, 1><<<grid, 128>>>(q8, sc, h_q8, h_sc, out, V); break;
+        case 2: k_dspark_screen_f32_7<4, 2><<<grid, 128>>>(q8, sc, h_q8, h_sc, out, V); break;
+        case 3: k_dspark_screen_f32_7<4, 3><<<grid, 128>>>(q8, sc, h_q8, h_sc, out, V); break;
+        case 4: k_dspark_screen_f32_7<4, 4><<<grid, 128>>>(q8, sc, h_q8, h_sc, out, V); break;
+        case 5: k_dspark_screen_f32_7<4, 5><<<grid, 128>>>(q8, sc, h_q8, h_sc, out, V); break;
+        case 6: k_dspark_screen_f32_7<4, 6><<<grid, 128>>>(q8, sc, h_q8, h_sc, out, V); break;
+        default: k_dspark_screen_f32_7<4, 7><<<grid, 128>>>(q8, sc, h_q8, h_sc, out, V); break;
+    }
+}
+
+// Draft-only 4-bit screen derived once from the q8 head: packed nibble = q4 + 7, one uint8 group max per 16 columns.
+// Reconstruction: w = (nibble - 7) * (gmax / 7) * sc_row. Nearly halves the per-draft head read vs q8.
+constexpr int kDsparkQ4Group = 16;
+constexpr int kDsparkQ4Groups = kInkHidden / kDsparkQ4Group;
+__device__ __forceinline__ float dspark_u8_to_f32(uint32_t u) {
+    return __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u)) - 8388608.0f;
+}
+
+__global__ void __launch_bounds__(256) k_dspark_build_q4(
+    const int8_t* __restrict__ q8,     // [V, 2304]
+    uint8_t* __restrict__ packed,      // [V, 1152]
+    uint8_t* __restrict__ gmax,        // [V, 144]
+    int V) {
+    static_assert(kDsparkQ4Group == 16, "8 lanes x 2 values per group");
+    const int row = blockIdx.x;
+    if (row >= V) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int sub = lane & 7;
+    const int8_t* src = q8 + (size_t)row * kInkHidden;
+    uint8_t* dst = packed + (size_t)row * (kInkHidden / 2);
+    uint8_t* gm = gmax + (size_t)row * kDsparkQ4Groups;
+    for (int g = warp * 4 + (lane >> 3); g < kDsparkQ4Groups; g += 32) {
+        const int8_t* s = src + g * kDsparkQ4Group + sub * 2;
+        const int v0 = (int)s[0], v1 = (int)s[1];
+        int am = max(v0 < 0 ? -v0 : v0, v1 < 0 ? -v1 : v1);
+#pragma unroll
+        for (int o = 4; o >= 1; o >>= 1) am = max(am, __shfl_xor_sync(0xFFFFFFFFu, am, o));
+        if (sub == 0) gm[g] = (uint8_t)am;
+        int q0 = 0, q1 = 0;
+        if (am > 0) {
+            const float inv = 7.0f / (float)am;
+            q0 = max(-7, min(7, __float2int_rn((float)v0 * inv)));
+            q1 = max(-7, min(7, __float2int_rn((float)v1 * inv)));
+        }
+        dst[g * 8 + sub] = (uint8_t)((q0 + 7) | ((q1 + 7) << 4));
+    }
+}
+
+template <int ROWS_PER_WARP, int MR>
+__global__ void __launch_bounds__(128) k_dspark_screen_q4(
+    const uint8_t* __restrict__ packed,  // [V, 1152]
+    const uint8_t* __restrict__ gmax,    // [V, 144]
+    const float* __restrict__ sc,        // [V]
+    const int8_t* __restrict__ h_q8,     // [MR, 2304]
+    const float* __restrict__ h_sc,      // [MR]
+    float* __restrict__ base_logits,     // [MR, V]
+    int V) {
+    static_assert(kInkHidden % 256 == 0, "K must be a multiple of 32 lanes x 8 nibbles");
+    constexpr int NT = kInkHidden / 256;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * (4 * ROWS_PER_WARP) + warp * ROWS_PER_WARP;
+    if (row0 >= V) return;
+
+    float acc[ROWS_PER_WARP][MR];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r)
+#pragma unroll
+        for (int m = 0; m < MR; ++m) acc[r][m] = 0.0f;
+    float sc7[ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int row = row0 + r;
+        sc7[r] = (row < V) ? sc[row] * (1.0f / 7.0f) : 0.0f;
+    }
+
+#pragma unroll 1
+    for (int t = 0; t < NT; ++t) {
+        const int col = t * 256 + lane * 8;
+        uint32_t lo_h[MR], hi_h[MR];
+        int32_t corr[MR];
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            const uint32_t ha = *reinterpret_cast<const uint32_t*>(h_q8 + (size_t)m * kInkHidden + col);
+            const uint32_t hb = *reinterpret_cast<const uint32_t*>(h_q8 + (size_t)m * kInkHidden + col + 4);
+            lo_h[m] = __byte_perm(ha, hb, 0x6420u);
+            hi_h[m] = __byte_perm(ha, hb, 0x7531u);
+            int32_t sh = dp4a_i8(ha, 0x01010101u, 0);
+            sh = dp4a_i8(hb, 0x01010101u, sh);
+            corr[m] = -7 * sh;
+        }
+        const int g = t * 16 + (lane >> 1);
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const int row = row0 + r;
+            if (row >= V) continue;
+            const uint32_t p = *reinterpret_cast<const uint32_t*>(
+                packed + (size_t)row * (kInkHidden / 2) + t * 128 + lane * 4);
+            const float gsc = dspark_u8_to_f32((uint32_t)gmax[(size_t)row * kDsparkQ4Groups + g]) * sc7[r];
+            const uint32_t lo = p & 0x0F0F0F0Fu;
+            const uint32_t hi = (p >> 4) & 0x0F0F0F0Fu;
+#pragma unroll
+            for (int m = 0; m < MR; ++m) {
+                int32_t d = dp4a_i8(lo, lo_h[m], corr[m]);
+                d = dp4a_i8(hi, hi_h[m], d);
+                const float f = __int_as_float(0x4B400000u + (uint32_t)d) - 12582912.0f;
+                acc[r][m] = fmaf(f, gsc, acc[r][m]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int row = row0 + r;
+        if (row >= V) continue;
+#pragma unroll
+        for (int m = 0; m < MR; ++m) {
+            const float s = warp_sum(acc[r][m]);
+            if (lane == 0) base_logits[(size_t)m * V + row] = s * h_sc[m];
+        }
+    }
+}
+
+inline void launch_dspark_screen_q4(const uint8_t* packed, const uint8_t* gmax, const float* sc,
+                                    const int8_t* h_q8, const float* h_sc, float* out, int V, int nr) {
+    const int grid = (V + 7) / 8;
+    switch (nr) {
+        case 1: k_dspark_screen_q4<2, 1><<<grid, 128>>>(packed, gmax, sc, h_q8, h_sc, out, V); break;
+        case 2: k_dspark_screen_q4<2, 2><<<grid, 128>>>(packed, gmax, sc, h_q8, h_sc, out, V); break;
+        case 3: k_dspark_screen_q4<2, 3><<<grid, 128>>>(packed, gmax, sc, h_q8, h_sc, out, V); break;
+        case 4: k_dspark_screen_q4<2, 4><<<grid, 128>>>(packed, gmax, sc, h_q8, h_sc, out, V); break;
+        case 5: k_dspark_screen_q4<2, 5><<<grid, 128>>>(packed, gmax, sc, h_q8, h_sc, out, V); break;
+        case 6: k_dspark_screen_q4<2, 6><<<grid, 128>>>(packed, gmax, sc, h_q8, h_sc, out, V); break;
+        default: k_dspark_screen_q4<2, 7><<<grid, 128>>>(packed, gmax, sc, h_q8, h_sc, out, V); break;
+    }
+}
+#endif
+#endif
+
 // Zero-Emulated-dp4a Bank-Conflict-Free FP32-FMA Screener for Volta sm_70 (V100 15.7 TFLOPS) & Pascal sm_60 (P100)!
 // Zero shared-memory LUT bank conflicts -> HBM2 bandwidth bound (~0.55 ms on V100 vs 4.9-6.7 ms emulated dp4a!)
+#if !defined(STRATA_INK_MAXWELL)
 __global__ void __launch_bounds__(128) k_dspark_screen_h2_7(
     const int8_t* __restrict__ q8,    // [V, 2304]
     const float* __restrict__ sc,     // [V]
-    const int8_t* __restrict__ h_q8,  // [7, 2304]
-    const float* __restrict__ h_sc,   // [7]
-    float* __restrict__ base_logits,  // [7, V]
-    int V) {
+    const int8_t* __restrict__ h_q8,  // [nr, 2304]
+    const float* __restrict__ h_sc,   // [nr]
+    float* __restrict__ base_logits,  // [nr, V]
+    int V, int nr) {
     __shared__ alignas(16) __half2 s_h[7][kInkHidden / 2];  // 32,256 B (linear read -> ZERO bank conflicts!)
     const int tid = threadIdx.x;
-    for (int m = 0; m < 7; ++m) {
+    for (int m = 0; m < nr; ++m) {
         const int8_t* src = h_q8 + (size_t)m * kInkHidden;
         for (int i = tid; i < (kInkHidden / 2); i += 128) {
             s_h[m][i] = __halves2half2(
@@ -371,8 +613,7 @@ __global__ void __launch_bounds__(128) k_dspark_screen_h2_7(
         const __half2 w6 = __halves2half2(__int2half_rn((int)(int8_t)(v.w)),       __int2half_rn((int)(int8_t)(v.w >> 8)));
         const __half2 w7 = __halves2half2(__int2half_rn((int)(int8_t)(v.w >> 16)), __int2half_rn((int)(int8_t)(v.w >> 24)));
         const int base = i * 8;
-#pragma unroll
-        for (int m = 0; m < 7; ++m) {
+        for (int m = 0; m < nr; ++m) {
             const __half2* hp = &s_h[m][base];
             __half2 a = acc[m];
             a = __hfma2(w0, hp[0], a); a = __hfma2(w1, hp[1], a);
@@ -383,13 +624,13 @@ __global__ void __launch_bounds__(128) k_dspark_screen_h2_7(
         }
     }
     const float sc_r = sc[row] * 127.0f;
-#pragma unroll
-    for (int m = 0; m < 7; ++m) {
+    for (int m = 0; m < nr; ++m) {
         const float2 f2 = __half22float2(acc[m]);
         float s = warp_sum(f2.x + f2.y);
         if (lane == 0) base_logits[(size_t)m * V + row] = s * sc_r * h_sc[m];
     }
 }
+#endif
 
 // Split fused kv_ctx [M, 2048] -> kc [M, 1024], vc [M, 1024]
 __global__ void __launch_bounds__(256) k_dspark_split_kv(
@@ -1112,6 +1353,7 @@ struct InkDSpark {
     float *d_cur = nullptr, *d_h = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
     float *d_qkv_fused = nullptr, *d_gu_fused = nullptr;
     float *d_attn_out = nullptr, *d_proj = nullptr, *d_g = nullptr, *d_u = nullptr, *d_act = nullptr;
+    float *d_attn_split = nullptr;  // [kDsparkAttnSplits, 8, 24, 2+128] partial softmax workspace (Maxwell split-K)
     float *d_ctx_tmp = nullptr, *d_kc_tmp = nullptr, *d_vc_tmp = nullptr, *d_kv_ctx_fused = nullptr;
     float *d_base_logits = nullptr;  // [7, V_unpadded] (slots 1..7)
     int32_t *d_cand_ids = nullptr;   // [7, K_cand]
@@ -1137,8 +1379,38 @@ struct InkDSpark {
     int32_t *h_meta_pin = nullptr;   // pinned [16] for async anchor/apos/pos
     int32_t *h_pos_pin = nullptr;    // pinned [max_batch] for zero-sync ingest_taps_from!
     cudaGraphExec_t draft_graph = nullptr;
+    int draft_graph_rows = 0;
+    int draft_graph_nd = 0;
     cudaGraphExec_t beam_graph = nullptr;
     int beam_graph_w = 0;
+
+    // Diagnostic only (STRATA_INK_DSPARK_PROF=1): per-phase cudaEvent timing, eager draft call.
+    enum ProfStage { PROF_EMBED, PROF_QKV, PROF_ATTN, PROF_O, PROF_GU, PROF_DOWN, PROF_NORM, PROF_SCREEN, PROF_CAND, PROF_MARKOV, PROF_SYNC, PROF_NSTAGE };
+    bool prof_active = false;
+    int prof_calls = 0;
+    int prof_gcalls = 0;
+    int prof_stage = 0;
+    double prof_acc[PROF_NSTAGE] = {};
+    cudaEvent_t prof_ev[2] = {nullptr, nullptr};
+
+    void prof_begin() {
+        if (!prof_ev[0]) {
+            cudaEventCreate(&prof_ev[0]);
+            cudaEventCreate(&prof_ev[1]);
+        }
+        for (int i = 0; i < PROF_NSTAGE; ++i) prof_acc[i] = 0.0;
+        prof_stage = 0;
+        cudaEventRecord(prof_ev[0], r.st);
+    }
+    inline void prof_mark(ProfStage st) {
+        if (!prof_active) return;
+        const int nxt = prof_stage ^ 1;
+        cudaEventRecord(prof_ev[nxt], r.st);
+        cudaEventSynchronize(prof_ev[nxt]);
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, prof_ev[prof_stage], prof_ev[nxt]) == cudaSuccess) prof_acc[st] += (double)ms;
+        prof_stage = nxt;
+    }
 
     // W=4 Multi-Branch Beam Tree buffers (~150 KB total!)
     float   *d_beam_state = nullptr;      // [4, 256]
@@ -1163,8 +1435,15 @@ struct InkDSpark {
     int32_t *h_pool_cnt = nullptr;        // pinned [1]
     // Pre-dequantized BF16 (sm_80+) or FP16 (sm_70/75) cache of DSpark's 3 tiny layers (+ fused kv_ctx!)
     std::unordered_map<std::string, uint16_t*> bf16_cache;
+    uint8_t* d_weight_cache = nullptr;
+    std::vector<std::string> weight_cache_names;
     uint16_t* d_bf16_pool = nullptr;
     __half*   d_unembed_fp16 = nullptr;  // Optional FP16 unembed on V100 sm_70 (32GB) -> 0.67 ms TC screening!
+#if defined(STRATA_INK_MAXWELL)
+    uint8_t* d_q4_pack = nullptr;        // Optional 4-bit draft screen [V, 1152] packed nibbles
+    uint8_t* d_q4_gmax = nullptr;        // [V, 144] per-16-column max |q8|
+    int      q4_v      = 0;
+#endif
     bool cache_is_fp16 = false;
     bool ctx_is_host[3] = {false, false, false};
     void* h_ctx_k_raw[3] = {nullptr, nullptr, nullptr};
@@ -1258,12 +1537,129 @@ struct InkDSpark {
         return true;
     }
 
+#if defined(STRATA_INK_MAXWELL)
+    void drop_q4_screen(const char* why = nullptr) {
+        if (d_q4_pack) { cudaFree(d_q4_pack); d_q4_pack = nullptr; }
+        if (d_q4_gmax) { cudaFree(d_q4_gmax); d_q4_gmax = nullptr; }
+        q4_v = 0;
+        if (why) std::fprintf(stderr, "[InkDSpark] dropped q4 draft screen (%s); falling back to q8 screen\n", why);
+    }
+
+    void build_q4_screen() {
+        if (!m.unembed_screen.ready) return;
+        if (!ink_dspark_screen4_env()) return;
+        const int V = m.unembed_screen.V;
+        if (V <= 0) return;
+        const size_t pack_b = (size_t)V * (kInkHidden / 2);
+        const size_t gmax_b = (size_t)V * kDsparkQ4Groups;
+        size_t grow_b = 0;
+        for (int il = 0; il < 3; ++il) {
+            if (!ctx_is_host[il] && m.man.c.dspark_is_swa[il] == 0 && ctx_cap[il] < max_ctx) {
+                grow_b = std::max(grow_b, (size_t)max_ctx * kInkKVHeads * kInkHeadDim * 2 * sizeof(__half));
+            }
+        }
+        const size_t headroom = 64ull << 20;
+        const size_t need = pack_b + gmax_b + grow_b + headroom;
+        size_t vf = 0, vt = 0;
+        if (ink_cuda_mem_info(&vf, &vt) != cudaSuccess || vf < need) {
+            std::fprintf(stderr, "[InkDSpark] q4 draft screen skipped: %.0f MiB free < %.0f MiB needed; using q8 screen\n",
+                         (double)vf / 1048576.0, (double)need / 1048576.0);
+            return;
+        }
+        uint8_t* pk = nullptr;
+        uint8_t* gm = nullptr;
+        if (cudaMalloc(&pk, pack_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "[InkDSpark] q4 draft screen skipped: packed cudaMalloc failed; using q8 screen\n");
+            return;
+        }
+        if (cudaMalloc(&gm, gmax_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(pk);
+            std::fprintf(stderr, "[InkDSpark] q4 draft screen skipped: gmax cudaMalloc failed; using q8 screen\n");
+            return;
+        }
+        k_dspark_build_q4<<<V, 256, 0, r.st>>>(m.unembed_screen.q8, pk, gm, V);
+        if (cudaStreamSynchronize(r.st) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(pk);
+            cudaFree(gm);
+            std::fprintf(stderr, "[InkDSpark] q4 draft screen skipped: build kernel failed; using q8 screen\n");
+            return;
+        }
+        d_q4_pack = pk;
+        d_q4_gmax = gm;
+        q4_v = V;
+        std::fprintf(stderr, "[InkDSpark] q4 draft screen on: V=%d, %.1f MiB [group=%d gmax 0..255 -> w=(nib-7)*(gmax/7)*sc], %.0f MiB free before, K_cand=%d\n",
+                     V, (double)(pack_b + gmax_b) / 1048576.0, kDsparkQ4Group, (double)vf / 1048576.0, K_cand);
+    }
+
+    void cache_weights_vram_if_host_mapped() {
+        if (m.sm_cc != 52 || !m.q8row_f32 || m.man.dspark.empty()) return;
+        size_t total = 0;
+        bool host_mapped = false;
+        for (const auto& kv : m.man.dspark) {
+            const auto& ti = kv.second;
+            total = (total + 255ull) & ~255ull;
+            total += ti.bytes;
+            cudaPointerAttributes attr{};
+            if (cudaPointerGetAttributes(&attr, (const void*)(m.d_trunk + ti.off)) != cudaSuccess) {
+                cudaGetLastError();
+                host_mapped = true;
+                continue;
+            }
+            if (attr.type != cudaMemoryTypeDevice || attr.device != m.primary_gpu) host_mapped = true;
+        }
+        if (!host_mapped) {
+            std::fprintf(stderr, "[InkDSpark] weights already device-resident on GPU%d (%zu tensors, %.1f MiB); VRAM copy cache skipped\n",
+                         m.primary_gpu, m.man.dspark.size(), (double)total / 1048576.0);
+            return;
+        }
+        size_t vfree = 0, vtot = 0;
+        const size_t headroom = 64ull << 20;
+        if (ink_cuda_mem_info(&vfree, &vtot) != cudaSuccess || vfree < total + headroom) {
+            std::fprintf(stderr, "[InkDSpark] VRAM weight cache skipped: %.0f MiB free < %.1f MiB weights + %zu MiB headroom; using mapped path\n",
+                         (double)vfree / 1048576.0, (double)total / 1048576.0, headroom >> 20);
+            return;
+        }
+        uint8_t* buf = nullptr;
+        if (cudaMalloc(&buf, total) != cudaSuccess) {
+            cudaGetLastError();
+            std::fprintf(stderr, "[InkDSpark] VRAM weight cache skipped: cudaMalloc %.1f MiB failed; using mapped path\n",
+                         (double)total / 1048576.0);
+            return;
+        }
+        size_t cur = 0;
+        for (const auto& kv : m.man.dspark) {
+            const auto& ti = kv.second;
+            cur = (cur + 255ull) & ~255ull;
+            if (cudaMemcpy(buf + cur, m.d_trunk + ti.off, ti.bytes, cudaMemcpyDefault) != cudaSuccess) {
+                cudaGetLastError();
+                for (const auto& nm : weight_cache_names) m.weight_alias.erase(nm);
+                weight_cache_names.clear();
+                cudaFree(buf);
+                std::fprintf(stderr, "[InkDSpark] VRAM weight cache skipped: device copy failed; using mapped path\n");
+                return;
+            }
+            m.weight_alias[kv.first] = buf + cur;
+            weight_cache_names.push_back(kv.first);
+            cur += ti.bytes;
+        }
+        d_weight_cache = buf;
+        std::fprintf(stderr, "[InkDSpark] cached %zu weights (%.1f MiB) in VRAM\n", weight_cache_names.size(), (double)total / 1048576.0);
+    }
+#endif
+
     void init(int ctx, int k_cand = 512, int init_glob_ctx = 0) {
         if (!m.man.has_dspark) return;
         if (InkDFlash2::requested()) {
             if (init_dflash2(ctx)) return;
         }
+#if defined(STRATA_INK_MAXWELL)
+        if (!df2_dspark_selected() && !df2_drafter_env().empty()) {   // Maxwell: an unset STRATA_INK_DRAFTER uses the in-pack DSpark
+#else
         if (!df2_dspark_selected()) {   // DFlash 2 is the only drafter (owner, 2026-11-26): no sidecar, or it could not start, means no drafter, not DSpark
+#endif
             std::fprintf(stderr, "[InkDFlash2] this run has no drafter (DFlash 2 is the only drafter and it is not used here: no sidecar file, 2..15 slots on a card below 24 GiB, or it could not start; STRATA_INK_DRAFTER=dspark selects the dormant DSpark)\n");
             ready = false;
             return;
@@ -1275,6 +1671,16 @@ struct InkDSpark {
         }
         max_ctx = ctx;
         K_cand = m.all_sf4_vram ? std::min(k_cand, 128) : k_cand;
+        if (const char* e = std::getenv("STRATA_INK_DSPARK_K_CAND")) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end && *end == '\0' && v >= 64 && v <= 2048) K_cand = m.all_sf4_vram ? (int)std::min(v, 128l) : (int)v;
+        }
+#if defined(STRATA_INK_MAXWELL)
+        else if (m.sm_cc == 52 && ink_dspark_screen4_env() && !m.all_sf4_vram) {
+            K_cand = 1024;   // q4 screen is noisier: a wider exact-scored pool restores candidate recall
+        }
+#endif
         const int swa_cap = std::min(max_ctx, m.man.c.dspark_swa_win + std::max(r.max_batch, 64));
         const int def_glob = rtx5090::dspark_opt_on() ? 32768
                            : ((ink_rtx5060ti_cfg(m.primary_gpu).c64_spec && r.max_slots >= 16) ? 256 : 8192);
@@ -1356,6 +1762,9 @@ struct InkDSpark {
         d_qkv_fused   = dalloc<float>(B * (kInkQDim + 2 * kInkKVDim));
         d_gu_fused    = dalloc<float>(B * (2 * kInkDsparkInter));
         d_attn_out    = dalloc<float>(B * kInkQDim);
+#if defined(STRATA_INK_MAXWELL)
+        d_attn_split  = dalloc<float>((size_t)kDsparkAttnSplits * kInkDsparkBlock * kInkHeads * (2 + kInkHeadDim));
+#endif
         d_proj        = dalloc<float>(B * kInkHidden);
         d_g           = dalloc<float>(B * kInkDsparkInter);
         d_u           = dalloc<float>(B * kInkDsparkInter);
@@ -1418,7 +1827,7 @@ struct InkDSpark {
         auto load_to_tc = [&](const std::string& wn, uint16_t* dst_u16) {
             const auto& ti = m.tinfo(wn);
             const int N = (int)ti.rows(), K = (int)ti.cols();
-            const uint8_t* W = m.d_trunk + ti.off;
+            const uint8_t* W = m.trunk_ptr(wn);
             __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(dst_u16);
             if (ti.fmt == FMT_BF16) {
                 if (cache_is_fp16) {
@@ -1515,7 +1924,7 @@ struct InkDSpark {
             if (vfree > u_elems * 2 + (2048ull << 20)) {
                 d_unembed_fp16 = dalloc<__half>(u_elems);
                 const auto& ui = m.tinfo("model.llm.unembed.weight");
-                const uint8_t* W = m.d_trunk + ui.off;
+                const uint8_t* W = m.trunk_ptr(ui.name);
                 const int V_rows = std::min(V_pad, (int)ui.rows());
                 if (ui.fmt == FMT_BF16) {
                     k_ink_bf16_to_fp16<<<((size_t)V_rows * kInkHidden + 255) / 256, 256, 0, r.st>>>(
@@ -1533,6 +1942,10 @@ struct InkDSpark {
                 INK_CK(cudaStreamSynchronize(r.st));
             }
         }
+#if defined(STRATA_INK_MAXWELL)
+        cache_weights_vram_if_host_mapped();
+        build_q4_screen();
+#endif
         ready = true;
         if (ink_rtx5060ti_cfg(m.primary_gpu).c64_spec && r.max_slots >= 2) {
             init_multislot(r.max_slots, ctx);
@@ -1838,12 +2251,12 @@ struct InkDSpark {
                     k_dspark_block_attn_batch_fp8<<<dim3(kInkKVHeads, bc), 128, 0, r.st>>>(
                         ms_q, ms_k, ms_v, ms_kv_desc[il],
                         ms_slot_ids + b0, ms_apos + b0,
-                        m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ms_kv_desc[il].cap_pos, bc, ms_attn_out);
+                        m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ms_kv_desc[il].cap_pos, bc, kInkDsparkBlock, ms_attn_out);
                 } else {
                     k_dspark_block_attn_batch<<<dim3(kInkKVHeads, bc), 128, 0, r.st>>>(
                         ms_q, ms_k, ms_v, ms_ctx_k[il], ms_ctx_v[il],
                         ms_slot_ids + b0, ms_apos + b0,
-                        m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ms_ctx_cap[il], bc, ms_attn_out);
+                        m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ms_ctx_cap[il], bc, kInkDsparkBlock, ms_attn_out);
                 }
                 dspark_linear_b8(p + ".self_attn.o_proj.weight", ms_attn_out, ms_proj, M, false);
                 k_ink_add<<<(M * kInkHidden + 255) / 256, 256, 0, r.st>>>(cur_p, cur_p, ms_proj, M * kInkHidden);
@@ -1893,9 +2306,23 @@ struct InkDSpark {
         } else {
             for (int b = 0; b < B; ++b) {
                 const float* hs7 = ms_cur + ((size_t)b * kInkDsparkBlock + 1) * kInkHidden;
-                k_dspark_quant_h_q8<<<7, 256, 0, r.st>>>(hs7, d_h_q8, d_h_sc);
-                k_dspark_screen_dp4a7<<<(V + 3) / 4, 128, 0, r.st>>>(
-                    m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V);
+#if defined(STRATA_INK_MAXWELL)
+                if (d_q4_pack && q4_v == V) {
+                    k_dspark_quant_h_q8<<<7, 256, 0, r.st>>>(hs7, d_h_q8, d_h_sc);
+                    launch_dspark_screen_q4(d_q4_pack, d_q4_gmax, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V, 7);
+                } else
+#endif
+                {
+                    k_dspark_quant_h_q8<<<7, 256, 0, r.st>>>(hs7, d_h_q8, d_h_sc);
+#if defined(STRATA_INK_MAXWELL)
+                    if (m.q8row_f32) {
+                        k_dspark_screen_f32_7<4><<<(V + 15) / 16, 128, 0, r.st>>>(
+                            m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V);
+                    } else
+#endif
+                    k_dspark_screen_dp4a7<<<(V + 3) / 4, 128, 0, r.st>>>(
+                        m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V, 7);
+                }
                 k_dspark_top_cand_s1<<<dim3(128, 7), 256, 0, r.st>>>(d_base_logits, V, d_top_tmp_ids, d_top_tmp_vals, V);
                 k_dspark_top_cand_s2<<<7, 256, 0, r.st>>>(
                     d_top_tmp_ids, d_top_tmp_vals, ms_k_cand,
@@ -1915,13 +2342,13 @@ struct InkDSpark {
         for (int s = 0; s < n_dr; ++s) {
             k_dspark_markov_prep_slots<<<B, 256, 0, r.st>>>(
                 ms_prev_toks, ms_rnn_state, ms_cur, s, ms_f_rnn, ms_slot_ids, ms_apos, ms_frnn_cap,
-                m.d_trunk + ti_mw1.off, ti_mw1.fmt, ms_rnn_joint, B);
+                m.trunk_ptr(ti_mw1.name), ti_mw1.fmt, ms_rnn_joint, B);
             dspark_linear_b8("dspark.markov_head.rnn_proj.weight", ms_rnn_joint, ms_rnn_proj, B);
             k_dspark_gru_upd_slots<<<B, 256, 0, r.st>>>(
-                ms_rnn_proj, (const float*)(m.d_trunk + ti_rpb.off), ms_rnn_state, ms_rnn_lat, B);
+                ms_rnn_proj, (const float*)m.trunk_ptr(ti_rpb.name), ms_rnn_state, ms_rnn_lat, B);
             dspark_linear_b8("dspark.markov_head.hidden_out.weight", ms_rnn_lat, ms_corr, B);
             k_dspark_add_bias_h_slots<<<dim3((kInkHidden + 255) / 256, B), 256, 0, r.st>>>(
-                ms_corr, (const float*)(m.d_trunk + ti_hob.off), ms_cur, s, true, B);
+                ms_corr, (const float*)m.trunk_ptr(ti_hob.name), ms_cur, s, true, B);
             k_dspark_score_cand_dp4a_slots<<<dim3((ms_k_cand + 7) / 8, B), 256, 0, r.st>>>(
                 m.unembed_screen.q8, m.unembed_screen.sc, ms_corr, ms_cand_ids, s, cand_stride, ms_k_cand, B, ms_cand_scores);
             k_dspark_top1_reduce_slots<<<B, 256, 0, r.st>>>(
@@ -1994,7 +2421,7 @@ struct InkDSpark {
             const int N = (int)ti.rows(), K = (int)ti.cols();
             auto it = bf16_cache.find(wn);
             const uint16_t* W16 = (it != bf16_cache.end()) ? it->second
-                                : ((!cache_is_fp16 && ti.fmt == FMT_BF16) ? reinterpret_cast<const uint16_t*>(m.d_trunk + ti.off) : nullptr);
+                                : ((!cache_is_fp16 && ti.fmt == FMT_BF16) ? reinterpret_cast<const uint16_t*>(m.trunk_ptr(wn)) : nullptr);
             if (W16) {
                 dspark_gemm_bf16(W16, X, Y, B, N, K, reuse_x);
                 return;
@@ -2024,11 +2451,27 @@ struct InkDSpark {
             const size_t new_elems = (size_t)target * kInkKVHeads * kInkHeadDim;
             const size_t old_bytes = (size_t)ctx_cap[il] * kInkKVHeads * kInkHeadDim * sizeof(__half);
             __half *nk = nullptr, *nv = nullptr;
-            if (cudaMalloc(&nk, new_elems * sizeof(__half)) != cudaSuccess ||
-                cudaMalloc(&nv, new_elems * sizeof(__half)) != cudaSuccess) {
-                (void)cudaGetLastError();
-                if (nk) cudaFree(nk);
-                if (nv) cudaFree(nv);
+            auto try_ctx_alloc = [&]() -> bool {
+                if (cudaMalloc(&nk, new_elems * sizeof(__half)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    return false;
+                }
+                if (cudaMalloc(&nv, new_elems * sizeof(__half)) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    cudaFree(nk);
+                    nk = nullptr;
+                    return false;
+                }
+                return true;
+            };
+            bool alloc_ok = try_ctx_alloc();
+#if defined(STRATA_INK_MAXWELL)
+            if (!alloc_ok && d_q4_pack) {
+                drop_q4_screen("global ctx growth");
+                alloc_ok = try_ctx_alloc();
+            }
+#endif
+            if (!alloc_ok) {
                 std::fprintf(stderr, "[InkDSpark] Tight VRAM while growing global ctx %d -> %d; disabling DSpark gracefully\n",
                              ctx_cap[il], target);
                 ready = false;
@@ -2095,8 +2538,8 @@ struct InkDSpark {
     }
 
     // Shared 3-layer Block-8 DSpark transformer + Top-K_cand screening (captured in both draft_graph and beam_graph!)
-    void emit_dspark_backbone() {
-        const int B = kInkDsparkBlock;  // 8
+    void emit_dspark_backbone(int rows, int nd) {
+        const int B = rows;  // active block rows (2..8)
         const auto& ei = m.tinfo("model.llm.embed.weight");
         k_ink_embed_norm<<<1, 256, 0, r.st>>>(
             m.embed_ptr(), ei.fmt,
@@ -2104,6 +2547,7 @@ struct InkDSpark {
             d_anchor_id, nullptr, nullptr, d_cur, 1, kInkHidden);
         const float* mask_e = (const float*)m.trunk_ptr("dspark.mask_embed");
         k_dspark_fill_mask<<<B - 1, 256, 0, r.st>>>(mask_e, d_cur, B);
+        prof_mark(PROF_EMBED);
 
         // 2. 3 non-causal block-attention layers (Fused QKV + Fused GU cuBLAS BF16 Tensor Cores -> < 0.85 ms total!)
         for (int il = 0; il < 3; ++il) {
@@ -2128,14 +2572,23 @@ struct InkDSpark {
                 d_q, (const float*)m.trunk_ptr(p + ".self_attn.q_norm.weight"), d_pos, m.man.c.dspark_rope_theta, B, kInkHeads);
             k_dspark_rmsnorm_rope<<<dim3(kInkKVHeads, B), 128, 0, r.st>>>(
                 d_k, (const float*)m.trunk_ptr(p + ".self_attn.k_norm.weight"), d_pos, m.man.c.dspark_rope_theta, B, kInkKVHeads);
+            prof_mark(PROF_QKV);
             if (ctx_is_host[il]) {
+#if defined(STRATA_INK_MAXWELL)
+                if (m.man.c.dspark_is_swa[il] != 0 && B <= kInkDsparkBlock) {
+                    k_dspark_block_attn_batch_splitg<<<dim3(kInkKVHeads, 3), 128, 0, r.st>>>(
+                        d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], d_apos,
+                        true, m.man.c.dspark_swa_win, ctx_cap[il], B, d_attn_out);
+                } else
+#endif
                 k_dspark_block_attn_batch<<<dim3(kInkKVHeads, 1), 128, 0, r.st>>>(
                     d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], nullptr, d_apos,
-                    m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ctx_cap[il], 1, d_attn_out);
+                    m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ctx_cap[il], 1, B, d_attn_out);
             } else {
                 // fast only (TC_ATTN): the drafter's global layers read the whole committed context for every block row (4.5 ms a call at 128K, one block per head and row): the
                 // tensor-core kernel in block mode (no bias, no sink, every row sees the whole block) reads each K/V tile once for the 8 rows
                 bool tc_done = false;
+#if !defined(STRATA_INK_MAXWELL)
                 if (m.man.c.dspark_is_swa[il] == 0 && sm120_cfg(m.primary_gpu).tc_attn && tcattn::force_ref() != 0 && B <= 10 && B <= r.tree_cap) {
                     InkKvVisitDesc cd{};
                     cd.k_f16 = const_cast<__half*>(reinterpret_cast<const __half*>(d_ctx_k[il])); cd.v_f16 = const_cast<__half*>(reinterpret_cast<const __half*>(d_ctx_v[il]));
@@ -2144,71 +2597,135 @@ struct InkDSpark {
                     tc_done = tcattn::launch(r.st, d_q, nullptr, nullptr, cd, nullptr, 0, d_apos, d_k, d_v, nullptr, nullptr, 0, r.d_attn_pm, r.d_attn_pl, r.d_attn_po, B, B, kBlk);
                     if (tc_done) tcattn::merge(r.st, r.d_attn_pm, r.d_attn_pl, r.d_attn_po, nullptr, d_attn_out, nullptr, d_apos, true, ctx_cap[il], B, B, kBlk);
                 }
+#endif
                 if (!tc_done)
+#if defined(STRATA_INK_MAXWELL)
+                if (m.man.c.dspark_is_swa[il] != 0 || !d_attn_split) {
+                    if (m.man.c.dspark_is_swa[il] != 0 && B <= kInkDsparkBlock) {
+                        k_dspark_block_attn_batch_splitg<<<dim3(kInkKVHeads, 3), 128, 0, r.st>>>(
+                            d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], d_apos,
+                            true, m.man.c.dspark_swa_win, ctx_cap[il], B, d_attn_out);
+                    } else {
+                        k_dspark_block_attn_batch<<<dim3(kInkKVHeads, 1), 128, 0, r.st>>>(
+                            d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], nullptr, d_apos,
+                            m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ctx_cap[il], 1, B, d_attn_out);
+                    }
+                } else {
+                    constexpr int kS = kDsparkAttnSplits;
+                    float* pml = d_attn_split;
+                    float* po  = d_attn_split + (size_t)kS * kInkDsparkBlock * kInkHeads * 2;
+                    k_dspark_block_attn_split<<<dim3(kInkKVHeads, kS), 128, 0, r.st>>>(
+                        d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], d_apos,
+                        false, m.man.c.dspark_swa_win, ctx_cap[il], B, kS, pml, po);
+                    k_dspark_block_attn_merge<<<dim3((kInkHeads + 3) / 4, B), 128, 0, r.st>>>(
+                        pml, po, kS, B, d_attn_out);
+                }
+#else
                 k_dspark_block_attn<<<dim3(kInkHeads, B), 128, 0, r.st>>>(
                     d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], d_apos,
                     m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ctx_cap[il], B, d_attn_out);
+#endif
             }
-            dspark_linear_b8(p + ".self_attn.o_proj.weight", d_attn_out, d_proj, B, false);
-            k_ink_add<<<(B * kInkHidden + 255) / 256, 256, 0, r.st>>>(d_cur, d_cur, d_proj, B * kInkHidden);
+            // Last layer: only rows 1..nd feed screening/markov; attention still sees all B rows as K/V.
+            const int nr = (il == 2) ? nd : B;
+            const float* att_src = (il == 2) ? (d_attn_out + (size_t)kInkQDim) : d_attn_out;
+            float* cur_base = (il == 2) ? (d_cur + (size_t)kInkHidden) : d_cur;
+            prof_mark(PROF_ATTN);
+            dspark_linear_b8(p + ".self_attn.o_proj.weight", att_src, d_proj, nr, false);
+            k_ink_add<<<(nr * kInkHidden + 255) / 256, 256, 0, r.st>>>(cur_base, cur_base, d_proj, nr * kInkHidden);
+            prof_mark(PROF_O);
 
-            k_ink_rms_norm<<<B, 256, 0, r.st>>>(d_cur, (const float*)m.trunk_ptr(p + ".post_attention_layernorm.weight"), d_h, nullptr, B, kInkHidden);
+            k_ink_rms_norm<<<nr, 256, 0, r.st>>>(cur_base, (const float*)m.trunk_ptr(p + ".post_attention_layernorm.weight"), d_h, nullptr, nr, kInkHidden);
             auto it_gu = bf16_cache.find(p + ".gu_fused");
             if (it_gu != bf16_cache.end()) {
-                dspark_gemm_bf16(it_gu->second, d_h, d_gu_fused, B, 2 * kInkDsparkInter, kInkHidden, false);
-                k_dspark_swiglu_fused<<<dim3((kInkDsparkInter + 255) / 256, B), 256, 0, r.st>>>(d_gu_fused, d_act, B);
+                dspark_gemm_bf16(it_gu->second, d_h, d_gu_fused, nr, 2 * kInkDsparkInter, kInkHidden, false);
+                k_dspark_swiglu_fused<<<dim3((kInkDsparkInter + 255) / 256, nr), 256, 0, r.st>>>(d_gu_fused, d_act, nr);
             } else if (m.all_sf4_vram) {
                 const std::string gu_names[2] = {
                     p + ".mlp.gate_proj.weight", p + ".mlp.up_proj.weight"
                 };
                 float* gu_ys[2] = { d_g, d_u };
-                r.linear_multi(gu_names, gu_ys, 2, d_h, B);
-                k_dspark_swiglu<<<(B * kInkDsparkInter + 255) / 256, 256, 0, r.st>>>(d_g, d_u, d_act, B * kInkDsparkInter);
+                r.linear_multi(gu_names, gu_ys, 2, d_h, nr);
+                k_dspark_swiglu<<<(nr * kInkDsparkInter + 255) / 256, 256, 0, r.st>>>(d_g, d_u, d_act, nr * kInkDsparkInter);
             } else {
-                dspark_linear_b8(p + ".mlp.gate_proj.weight", d_h, d_g, B, false);
-                dspark_linear_b8(p + ".mlp.up_proj.weight", d_h, d_u, B, true);
-                k_dspark_swiglu<<<(B * kInkDsparkInter + 255) / 256, 256, 0, r.st>>>(d_g, d_u, d_act, B * kInkDsparkInter);
+                dspark_linear_b8(p + ".mlp.gate_proj.weight", d_h, d_g, nr, false);
+                dspark_linear_b8(p + ".mlp.up_proj.weight", d_h, d_u, nr, true);
+                k_dspark_swiglu<<<(nr * kInkDsparkInter + 255) / 256, 256, 0, r.st>>>(d_g, d_u, d_act, nr * kInkDsparkInter);
             }
-            dspark_linear_b8(p + ".mlp.down_proj.weight", d_act, d_proj, B, false);
-            k_ink_add<<<(B * kInkHidden + 255) / 256, 256, 0, r.st>>>(d_cur, d_cur, d_proj, B * kInkHidden);
+            prof_mark(PROF_GU);
+            dspark_linear_b8(p + ".mlp.down_proj.weight", d_act, d_proj, nr, false);
+            k_ink_add<<<(nr * kInkHidden + 255) / 256, 256, 0, r.st>>>(cur_base, cur_base, d_proj, nr * kInkHidden);
+            prof_mark(PROF_DOWN);
         }
 
         // 3. Final norm + ultra-fast dp4a INT8 base logits (~0.30 ms!) + 896-CTA 2-stage Top-512 (~0.03 ms!)
-        k_ink_rms_norm<<<B, 256, 0, r.st>>>(d_cur, (const float*)m.trunk_ptr("dspark.norm.weight"), d_cur, nullptr, B, kInkHidden);
+        k_ink_rms_norm<<<nd + 1, 256, 0, r.st>>>(d_cur, (const float*)m.trunk_ptr("dspark.norm.weight"), d_cur, nullptr, nd + 1, kInkHidden);
+        prof_mark(PROF_NORM);
         const int V = m.man.c.vocab_unpadded;
         const float* base_logits_7 = d_base_logits;
         int base_ld = V;
+        static bool logged_screen_path = false;
+        if (!logged_screen_path) {
+            logged_screen_path = true;
+            const char* path = d_unembed_fp16 ? "fp16-cublas"
+                             : !m.unembed_screen.ready ? "linear-fallback" : "screen-dp4a7";
+#if defined(STRATA_INK_MAXWELL)
+            if (d_q4_pack && q4_v == V) path = "screen-q4";
+            else if (m.unembed_screen.ready && m.q8row_f32) path = "screen-f32-7";
+#endif
+            std::fprintf(stderr, "[InkDSpark] base-logit screen path: %s (unembed_screen.ready=%d, V=%d)\n",
+                         path, (int)m.unembed_screen.ready, V);
+        }
         if (d_unembed_fp16) {
             const int V_pad = (V + 7) & ~7;
-            const size_t nx = 8ull * kInkHidden;
+            const int nr = nd + 1;
+            const size_t nx = (size_t)nr * kInkHidden;
             __half* x_fp16 = reinterpret_cast<__half*>(r.d_x_bf16);
             k_ink_f32_to_fp16<<<(nx + 255) / 256, 256, 0, r.st>>>(d_cur, x_fp16, nx);
             const float a = 1.0f, b = 0.0f;
             INK_CUBLAS_CK(cublasGemmEx(
-                r.cublas, CUBLAS_OP_T, CUBLAS_OP_N, V_pad, 8, kInkHidden, &a,
+                r.cublas, CUBLAS_OP_T, CUBLAS_OP_N, V_pad, nr, kInkHidden, &a,
                 d_unembed_fp16, CUDA_R_16F, kInkHidden, x_fp16, CUDA_R_16F, kInkHidden, &b,
                 d_base_logits, CUDA_R_32F, V_pad, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             base_logits_7 = d_base_logits + V_pad;
             base_ld = V_pad;
         } else if (m.unembed_screen.ready) {
-            k_dspark_quant_h_q8<<<7, 256, 0, r.st>>>(d_cur + kInkHidden, d_h_q8, d_h_sc);
-            if (m.sm_cc == 70 || m.sm_cc == 60) {
-                k_dspark_screen_h2_7<<<(V + 3) / 4, 128, 0, r.st>>>(
-                    m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V);
-            } else {
-                k_dspark_screen_dp4a7<<<(V + 3) / 4, 128, 0, r.st>>>(
-                    m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V);
+#if defined(STRATA_INK_MAXWELL)
+            if (d_q4_pack && q4_v == V) {
+                k_dspark_quant_h_q8<<<nd, 256, 0, r.st>>>(d_cur + kInkHidden, d_h_q8, d_h_sc);
+                launch_dspark_screen_q4(d_q4_pack, d_q4_gmax, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V, nd);
+            } else
+#endif
+            {
+                k_dspark_quant_h_q8<<<nd, 256, 0, r.st>>>(d_cur + kInkHidden, d_h_q8, d_h_sc);
+#if defined(STRATA_INK_MAXWELL)
+                if (m.q8row_f32) {
+                    launch_dspark_screen_f32(m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V, nd);
+                } else
+#endif
+#if !defined(STRATA_INK_MAXWELL)
+                if (m.sm_cc == 70 || m.sm_cc == 60) {
+                    k_dspark_screen_h2_7<<<(V + 3) / 4, 128, 0, r.st>>>(
+                        m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V, nd);
+                } else
+#endif
+                {
+                    k_dspark_screen_dp4a7<<<(V + 3) / 4, 128, 0, r.st>>>(
+                        m.unembed_screen.q8, m.unembed_screen.sc, d_h_q8, d_h_sc, d_base_logits, V, nd);
+                }
             }
         } else {
-            r.linear("model.llm.unembed.weight", d_cur + kInkHidden, d_base_logits, 7, V);
+            r.linear("model.llm.unembed.weight", d_cur + kInkHidden, d_base_logits, nd, V);
         }
-        k_dspark_top_cand_s1<<<dim3(128, 7), 256, 0, r.st>>>(base_logits_7, V, d_top_tmp_ids, d_top_tmp_vals, base_ld);
-        k_dspark_top_cand_s2<<<7, 256, 0, r.st>>>(d_top_tmp_ids, d_top_tmp_vals, K_cand, d_cand_ids, d_cand_base);
+        prof_mark(PROF_SCREEN);
+        k_dspark_top_cand_s1<<<dim3(128, nd), 256, 0, r.st>>>(base_logits_7, V, d_top_tmp_ids, d_top_tmp_vals, base_ld);
+        k_dspark_top_cand_s2<<<nd, 256, 0, r.st>>>(d_top_tmp_ids, d_top_tmp_vals, K_cand, d_cand_ids, d_cand_base);
+        prof_mark(PROF_CAND);
     }
 
     // Emit full Block-8 draft graph body (100% CUDA-Graph capturable -> < 0.45 ms on RTX 5090!)
-    void emit_draft_block8() {
-        emit_dspark_backbone();
+    void emit_draft_block8(int rows, int nd) {
+        emit_dspark_backbone(rows, nd);
 
         // 4. Multi-CTA 7-step on-GPU Markov RNN loop (with pre-packed BF16 weights + dp4a_i8 candidate scoring!)
         INK_CK(cudaMemsetAsync(d_rnn_state, 0, kInkMarkovRank * 4, r.st));
@@ -2219,24 +2736,24 @@ struct InkDSpark {
         const bool use_dp4a_cand = (m.unembed_screen.ready && (m.sm_cc == 61 || m.sm_cc >= 75));
 
         const int32_t* prev_ptr = d_anchor_id;
-        for (int s = 0; s < 7; ++s) {
+        for (int s = 0; s < nd; ++s) {
             const float* hs = d_cur + (size_t)(s + 1) * kInkHidden;
             k_dspark_markov_prep<<<1, 256, 0, r.st>>>(
                 prev_ptr, d_rnn_state, hs, d_f_rnn, d_apos, frnn_cap,
-                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint);
+                m.trunk_ptr(ti_mw1.name), ti_mw1.fmt, d_rnn_joint);
             dspark_linear_b8("dspark.markov_head.rnn_proj.weight", d_rnn_joint, d_rnn_proj, 1);
             k_dspark_markov_gru_upd<<<1, 256, 0, r.st>>>(
-                d_rnn_proj, (const float*)(m.d_trunk + ti_rpb.off), d_rnn_state, d_rnn_lat);
+                d_rnn_proj, (const float*)m.trunk_ptr(ti_rpb.name), d_rnn_state, d_rnn_lat);
             dspark_linear_b8("dspark.markov_head.hidden_out.weight", d_rnn_lat, d_corr, 1);
             k_dspark_add_bias_and_h<<<(kInkHidden + 255) / 256, 256, 0, r.st>>>(
-                d_corr, (const float*)(m.d_trunk + ti_hob.off), hs, m.unembed_screen.ready);
+                d_corr, (const float*)m.trunk_ptr(ti_hob.name), hs, m.unembed_screen.ready);
             if (use_dp4a_cand) {
                 k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
                     m.unembed_screen.q8, m.unembed_screen.sc, d_corr,
                     d_cand_ids + (size_t)s * K_cand, nullptr, K_cand, 1, d_cand_scores);
             } else {
                 k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                    m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
+                    m.trunk_ptr(ti_un.name), ti_un.fmt, (int)ti_un.rows(),
                     d_corr, d_cand_ids + (size_t)s * K_cand,
                     m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
                     K_cand, d_cand_scores);
@@ -2246,11 +2763,12 @@ struct InkDSpark {
                 d_top2_ids + 2 * s, d_top2_probs + 2 * s);
             prev_ptr = d_top2_ids + 2 * s;
         }
+        prof_mark(PROF_MARKOV);
     }
 
     // Emit True W=2..4 Multi-Branch On-GPU Markov Beam Tree Graph (captures ALL 7 beam steps in ONE CUDA Graph!)
     void emit_draft_beam_tree(int beam_w) {
-        emit_dspark_backbone();
+        emit_dspark_backbone(kInkDsparkBlock, 7);
 
         const auto& ti_mw1 = m.tinfo("dspark.markov_head.markov_w1.weight");
         const auto& ti_rpb = m.tinfo("dspark.markov_head.rnn_proj.bias");
@@ -2267,14 +2785,14 @@ struct InkDSpark {
             const float* hs = d_cur + (size_t)(s + 1) * kInkHidden;
             k_dspark_markov_prep_batch<<<nw, 256, 0, r.st>>>(
                 d_beam_prev_tok, d_beam_state, hs, d_f_rnn, d_apos, frnn_cap,
-                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint_b, nw);
+                m.trunk_ptr(ti_mw1.name), ti_mw1.fmt, d_rnn_joint_b, nw);
             dspark_linear_b8("dspark.markov_head.rnn_proj.weight", d_rnn_joint_b, d_rnn_proj_b, nw);
             k_dspark_markov_gru_upd_batch<<<nw, 256, 0, r.st>>>(
-                d_rnn_proj_b, (const float*)(m.d_trunk + ti_rpb.off),
+                d_rnn_proj_b, (const float*)m.trunk_ptr(ti_rpb.name),
                 d_beam_state, d_beam_state_next, d_rnn_lat_b, nw);
             dspark_linear_b8("dspark.markov_head.hidden_out.weight", d_rnn_lat_b, d_corr_b, nw);
             k_dspark_add_bias_and_h_batch<<<dim3((kInkHidden + 255) / 256, nw), 256, 0, r.st>>>(
-                d_corr_b, (const float*)(m.d_trunk + ti_hob.off), hs, m.unembed_screen.ready, nw);
+                d_corr_b, (const float*)m.trunk_ptr(ti_hob.name), hs, m.unembed_screen.ready, nw);
             if (use_dp4a_cand) {
                 k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
                     m.unembed_screen.q8, m.unembed_screen.sc, d_corr_b,
@@ -2282,7 +2800,7 @@ struct InkDSpark {
             } else {
                 for (int b = 0; b < nw; ++b) {
                     k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                        m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
+                        m.trunk_ptr(ti_un.name), ti_un.fmt, (int)ti_un.rows(),
                         d_corr_b + (size_t)b * kInkHidden, d_cand_ids + (size_t)s * K_cand,
                         m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
                         K_cand, d_cand_scores_b + (size_t)b * K_cand);
@@ -2297,19 +2815,46 @@ struct InkDSpark {
     }
 
     // Draft 7 tokens (Block-8) at custom RoPE position pos0 while attending committed ctx [0..ctx_apos-1]!
-    void draft_block8_at(int32_t anchor_tok, int ctx_apos, int pos0, int32_t* out_ids_7, float* out_conf_7 = nullptr) {
+    void draft_block8_at(int32_t anchor_tok, int ctx_apos, int pos0, int32_t* out_ids_7, float* out_conf_7 = nullptr, int want_nd = 7) {
+        want_nd = std::max(0, std::min(7, want_nd));
+        if (want_nd <= 0) return;
         if (df2) {
             // a block that starts past the committed context (the 2-block chain) attends the context and its own rows; the gap in between is masked
             float conf[7];
             const int32_t slot0 = 0;
             const bool ok = df2->draft(1, &slot0, &anchor_tok, &pos0, out_ids_7, conf, &ctx_apos);
             for (int s = 0; s < 7; ++s) {
-                if (!ok) out_ids_7[s] = anchor_tok;
-                if (out_conf_7) out_conf_7[s] = ok ? conf[s] : 0.0f;
+                if (s < want_nd) {
+                    if (!ok) out_ids_7[s] = anchor_tok;
+                    if (out_conf_7) out_conf_7[s] = ok ? conf[s] : 0.0f;
+                } else {
+                    out_ids_7[s] = anchor_tok;
+                    if (out_conf_7) out_conf_7[s] = 0.0f;
+                }
             }
             return;
         }
         const int B = kInkDsparkBlock;  // 8
+        const int rows = ink_dspark_rows_env();
+        const int nd = std::min(want_nd, rows - 1);
+        if (nd <= 0) return;
+        static const bool dspark_prof = [] {
+            const char* e = std::getenv("STRATA_INK_DSPARK_PROF");
+            return e && *e && std::strcmp(e, "0") != 0;
+        }();
+        static const bool dspark_graph_prof = [] {
+            const char* e = std::getenv("STRATA_INK_DSPARK_PROF_GRAPH");
+            return e && *e && std::strcmp(e, "0") != 0;
+        }();
+        const bool do_prof = dspark_prof;
+        const bool do_graph_prof = !do_prof && dspark_graph_prof;
+        std::chrono::steady_clock::time_point g_t0;
+        if (do_prof) {
+            prof_active = true;
+            ++prof_calls;
+            prof_begin();
+        }
+        if (do_graph_prof) g_t0 = std::chrono::steady_clock::now();
         h_meta_pin[0] = anchor_tok;
         h_meta_pin[1] = ctx_apos;
         for (int i = 0; i < B; ++i) h_meta_pin[2 + i] = pos0 + i;
@@ -2317,12 +2862,13 @@ struct InkDSpark {
         INK_CK(cudaMemcpyAsync(d_apos,      h_meta_pin + 1, 4, cudaMemcpyHostToDevice, r.st));
         INK_CK(cudaMemcpyAsync(d_pos,       h_meta_pin + 2, B * 4, cudaMemcpyHostToDevice, r.st));
 
-        if (r.use_cuda_graph) {
-            if (!draft_graph) {
+        if (r.use_cuda_graph && !do_prof) {
+            if (!draft_graph || draft_graph_rows != rows || draft_graph_nd != nd) {
+                if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
                 cudaGraph_t gr = nullptr;
                 cudaError_t ce = cudaStreamBeginCapture(r.st, cudaStreamCaptureModeThreadLocal);
                 if (ce == cudaSuccess) {
-                    emit_draft_block8();
+                    emit_draft_block8(rows, nd);
                     ce = cudaStreamEndCapture(r.st, &gr);
                     if (ce == cudaSuccess && gr) {
                         ce = cudaGraphInstantiate(&draft_graph, gr, nullptr, nullptr, 0);
@@ -2333,28 +2879,64 @@ struct InkDSpark {
                     (void)cudaGetLastError();
                     if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
                     r.use_cuda_graph = false;
-                    emit_draft_block8();
+                    emit_draft_block8(rows, nd);
                 } else {
+                    draft_graph_rows = rows;
+                    draft_graph_nd = nd;
                     INK_CK(cudaGraphLaunch(draft_graph, r.st));
                 }
             } else {
                 INK_CK(cudaGraphLaunch(draft_graph, r.st));
             }
         } else {
-            emit_draft_block8();
+            emit_draft_block8(rows, nd);
         }
-        INK_CK(cudaMemcpyAsync(h_top2_ids, d_top2_ids, 14 * 4, cudaMemcpyDeviceToHost, r.st));
-        INK_CK(cudaMemcpyAsync(h_top2_probs, d_top2_probs, 14 * 4, cudaMemcpyDeviceToHost, r.st));
+        INK_CK(cudaMemcpyAsync(h_top2_ids, d_top2_ids, (size_t)nd * 2 * 4, cudaMemcpyDeviceToHost, r.st));
+        INK_CK(cudaMemcpyAsync(h_top2_probs, d_top2_probs, (size_t)nd * 2 * 4, cudaMemcpyDeviceToHost, r.st));
         INK_CK(cudaStreamSynchronize(r.st));
         for (int s = 0; s < 7; ++s) {
-            out_ids_7[s] = h_top2_ids[2 * s];
-            if (out_conf_7) out_conf_7[s] = h_top2_probs[2 * s];
+            if (s < nd) {
+                out_ids_7[s] = h_top2_ids[2 * s];
+                if (out_conf_7) out_conf_7[s] = h_top2_probs[2 * s];
+            } else {
+                out_ids_7[s] = anchor_tok;
+                if (out_conf_7) out_conf_7[s] = 0.0f;
+            }
+        }
+        const int V = m.man.c.vocab_unpadded;
+        if (do_prof) {
+            prof_mark(PROF_SYNC);
+            prof_active = false;
+            if (prof_calls >= 2 && ((prof_calls - 2) % 8) == 0) {
+                double total = 0.0;
+                for (int i = 0; i < PROF_NSTAGE; ++i) total += prof_acc[i];
+                std::fprintf(stderr,
+                    "[DSPARK-PROF] calls=%d draft=%.2fms | embed=%.2f qkv=%.2f attn=%.2f o=%.2f gu=%.2f down=%.2f norm=%.2f screen=%.2f cand=%.2f markov=%.2f sync=%.2f | rows=%d nd=%d apos=%d cap=%d/%d/%d swa=%d/%d/%d swa_win=%d V=%d screen_ready=%d graph=0\n",
+                    prof_calls, total,
+                    prof_acc[PROF_EMBED], prof_acc[PROF_QKV], prof_acc[PROF_ATTN], prof_acc[PROF_O],
+                    prof_acc[PROF_GU], prof_acc[PROF_DOWN], prof_acc[PROF_NORM], prof_acc[PROF_SCREEN],
+                    prof_acc[PROF_CAND], prof_acc[PROF_MARKOV], prof_acc[PROF_SYNC],
+                    rows, nd, ctx_apos, ctx_cap[0], ctx_cap[1], ctx_cap[2],
+                    (int)m.man.c.dspark_is_swa[0], (int)m.man.c.dspark_is_swa[1], (int)m.man.c.dspark_is_swa[2],
+                    m.man.c.dspark_swa_win, V, (int)m.unembed_screen.ready);
+            }
+        }
+        if (do_graph_prof) {
+            const double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_t0).count();
+            ++prof_gcalls;
+            if (prof_gcalls >= 2 && ((prof_gcalls - 2) % 8) == 0) {
+                std::fprintf(stderr,
+                    "[DSPARK-PROF] calls=%d graph_draft=%.2fms | rows=%d apos=%d cap=%d/%d/%d swa=%d/%d/%d swa_win=%d V=%d screen_ready=%d graph=%d\n",
+                    prof_gcalls, gms, rows, ctx_apos, ctx_cap[0], ctx_cap[1], ctx_cap[2],
+                    (int)m.man.c.dspark_is_swa[0], (int)m.man.c.dspark_is_swa[1], (int)m.man.c.dspark_is_swa[2],
+                    m.man.c.dspark_swa_win, V, (int)m.unembed_screen.ready, (int)r.use_cuda_graph);
+            }
         }
     }
 
     // Draft 7 tokens (Block-8) + Top-2 candidates per slot on GPU (CUDA Graph captured!)
-    void draft_block8(int32_t anchor_tok, int apos, int32_t* out_ids_7, float* out_conf_7 = nullptr) {
-        draft_block8_at(anchor_tok, apos, apos, out_ids_7, out_conf_7);
+    void draft_block8(int32_t anchor_tok, int apos, int32_t* out_ids_7, float* out_conf_7 = nullptr, int want_nd = 7) {
+        draft_block8_at(anchor_tok, apos, apos, out_ids_7, out_conf_7, want_nd);
     }
 
     // DFlash 2 drafts one linear chain, so its "tree" is a path of the anchor and up to 7 drafts. The node count follows the same expected-tokens-per-cost rule
@@ -2575,6 +3157,11 @@ struct InkDSpark {
     }
 
     void free_all() {
+        for (const auto& nm : weight_cache_names) m.weight_alias.erase(nm);
+        weight_cache_names.clear();
+        if (d_weight_cache) { cudaFree(d_weight_cache); d_weight_cache = nullptr; }
+        if (prof_ev[0]) { cudaEventDestroy(prof_ev[0]); prof_ev[0] = nullptr; }
+        if (prof_ev[1]) { cudaEventDestroy(prof_ev[1]); prof_ev[1] = nullptr; }
         if (df2) { df2->free_all(); delete df2; df2 = nullptr; }
         free_multislot();
         if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
@@ -2582,6 +3169,9 @@ struct InkDSpark {
         bf16_cache.clear();
         if (d_bf16_pool) { cudaFree(d_bf16_pool); d_bf16_pool = nullptr; }
         if (d_unembed_fp16) { cudaFree(d_unembed_fp16); d_unembed_fp16 = nullptr; }
+#if defined(STRATA_INK_MAXWELL)
+        drop_q4_screen();
+#endif
         for (int il = 0; il < 3; ++il) {
             if (ctx_is_host[il]) {
                 if (h_ctx_k_raw[il]) { cudaFreeHost(h_ctx_k_raw[il]); h_ctx_k_raw[il] = nullptr; }
@@ -2595,6 +3185,7 @@ struct InkDSpark {
         }
         auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         fr(d_f_rnn); fr(d_cur); fr(d_h); fr(d_q); fr(d_k); fr(d_v); fr(d_qkv_fused); fr(d_gu_fused); fr(d_attn_out);
+        fr(d_attn_split);
         fr(d_proj); fr(d_g); fr(d_u); fr(d_act); fr(d_ctx_tmp); fr(d_kc_tmp); fr(d_vc_tmp); fr(d_kv_ctx_fused);
         fr(d_base_logits); fr(d_cand_ids); fr(d_cand_base); fr(d_top_tmp_ids); fr(d_top_tmp_vals); fr(d_h_q8); fr(d_h_sc); fr(d_cand_scores);
         fr(d_rnn_state); fr(d_rnn_joint); fr(d_rnn_proj); fr(d_rnn_lat);

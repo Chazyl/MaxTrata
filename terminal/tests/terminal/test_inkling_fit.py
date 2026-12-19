@@ -167,6 +167,21 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         self.assertEqual(f_3p100, ["--gpus", "3", "--layer-split", "auto"])
         f_mixed = inkling_fit.multi_gpu_flags([{"vram_gb": 24, "arch": "sm_86"}, {"vram_gb": 12, "arch": "sm_89"}])
         self.assertEqual(f_mixed, ["--gpus", "2", "--layer-split", "auto"])
+
+        # Same-CC EP-capable Maxwell (sm_50/sm_52): 2..4 cards let the engine choose expert-parallel
+        # with hardware-derived weights/placement; mixed/unknown/unsupported capabilities keep layer-split.
+        f_m2 = inkling_fit.multi_gpu_flags([{"vram_gb": 8, "arch": "sm_52"}, {"vram_gb": 4, "arch": "sm_52"}], windows=False)
+        self.assertEqual(f_m2, ["--gpus", "2"])
+        f_m3 = inkling_fit.multi_gpu_flags([{"vram_gb": 8, "arch": "52"}] * 3, windows=True)
+        self.assertEqual(f_m3, ["--gpus", "3"])
+        f_m3c = inkling_fit.multi_gpu_flags([{"vram_gb": 8, "compute_cap": 50}] * 3)
+        self.assertEqual(f_m3c, ["--gpus", "3", "--layer-split", "auto"])
+        f_m4 = inkling_fit.multi_gpu_flags([{"vram_gb": 8, "arch": "sm_52"}] * 4)
+        self.assertEqual(f_m4, ["--gpus", "4"])
+        f_mixed_m = inkling_fit.multi_gpu_flags([{"vram_gb": 8, "arch": "sm_52"}, {"vram_gb": 8, "arch": "sm_86"}])
+        self.assertEqual(f_mixed_m, ["--gpus", "2", "--layer-split", "auto"])
+        f_unknown = inkling_fit.multi_gpu_flags([{"vram_gb": 8}, {"vram_gb": 8}])
+        self.assertEqual(f_unknown, ["--gpus", "2", "--layer-split", "auto"])
         # 2x 16 GiB GPUs (e.g. RTX 5080 + RTX 5070 Ti) fit SQ-15, SQ-20, UD-Q4_K_XL, UD-Q8_K_XL 100% in VRAM
         for build in ("SQ-15", "SQ-20", "UD-Q4_K_XL", "UD-Q8_K_XL"):
             p_dual = inkling_fit.place(build, 16.0, 32.0, ctx=32768, extra_vram_gib=16.0)

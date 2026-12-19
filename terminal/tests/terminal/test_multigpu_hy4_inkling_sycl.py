@@ -74,6 +74,79 @@ class InklingKindMultiGpuTests(unittest.TestCase):
             single = {"arch": "inkling2_loop", "backend": "hip", "gpu": 0, "args": list(self.BASE)}
             self.assertNotIn("--gpus", inkling_kind.engine_args(single, "x", announce=False))
 
+    def test_maxwell_2_to_4_gpu_select_engine_auto_ep_and_keep_explicit_flags(self):
+        caps = {0: 52, 1: 52, 2: 52, 3: 52}
+        with mock.patch.object(inkling_kind, "probe", return_value=None), \
+                mock.patch.object(inkling_kind, "_gpu_compute_caps", return_value=caps), \
+                mock.patch.object(inkling_kind, "_gpu_descriptors", return_value=[]):
+            for gpu, want_ord in (([0, 1], "1,0"), ([0, 1, 2], "2,0,1")):
+                cfg = {"arch": "inkling2_loop", "backend": "cuda", "gpu": gpu, "args": list(self.BASE)}
+                args = inkling_kind.engine_args(cfg, "x", announce=False)
+                self.assertEqual(args[args.index("--gpus") + 1], want_ord, gpu)
+                self.assertNotIn("--layer-split", args, gpu)
+                self.assertNotIn("--ep-split", args, gpu)
+            cfg4 = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1, 2, 3], "args": list(self.BASE)}
+            args4 = inkling_kind.engine_args(cfg4, "x", announce=False)
+            self.assertEqual(args4[args4.index("--gpus") + 1], "3,0,1,2")
+            self.assertNotIn("--layer-split", args4)
+            self.assertNotIn("--ep-split", args4)
+            # roles, not just gpu list, are read for the selection
+            cfg_roles = {"arch": "inkling2_loop", "backend": "cuda",
+                         "gpu_roles": {"0": "main", "1": "helper", "2": "helper"}, "args": list(self.BASE)}
+            args_roles = inkling_kind.engine_args(cfg_roles, "x", announce=False)
+            self.assertNotIn("--layer-split", args_roles)
+            self.assertNotIn("--ep-split", args_roles)
+
+    def test_non_maxwell_mixed_and_unknown_caps_keep_layer_split_auto(self):
+        for caps, gpu in (({0: 120, 1: 120}, [0, 1]), ({0: 86, 1: 89}, [0, 1]), ({0: 52, 1: 86}, [0, 1]),
+                          ({0: 52}, [0, 1]), ({}, [0, 1]), ({0: 120, 1: 120, 2: 120}, [0, 1, 2]),
+                          ({0: 50, 1: 52, 2: None}, [0, 1, 2])):
+            with mock.patch.object(inkling_kind, "probe", return_value=None), \
+                    mock.patch.object(inkling_kind, "_gpu_compute_caps", return_value=caps), \
+                    mock.patch.object(inkling_kind, "_gpu_descriptors", return_value=[]):
+                cfg = {"arch": "inkling2_loop", "backend": "cuda", "gpu": gpu, "args": list(self.BASE)}
+                args = inkling_kind.engine_args(cfg, "x", announce=False)
+                self.assertEqual(args[args.index("--layer-split") + 1], "auto", caps)
+                self.assertNotIn("--ep-split", args, caps)
+        # Unknown capability on one of two Maxwell-looking cards still falls back safely
+        with mock.patch.object(inkling_kind, "probe", return_value=None), \
+                mock.patch.object(inkling_kind, "_gpu_compute_caps", return_value={0: 52}), \
+                mock.patch.object(inkling_kind, "_gpu_descriptors", return_value=[]):
+            cfg = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1], "args": list(self.BASE)}
+            args = inkling_kind.engine_args(cfg, "x", announce=False)
+            self.assertEqual(args[args.index("--layer-split") + 1], "auto")
+            self.assertNotIn("--ep-split", args)
+
+    def test_explicit_layer_split_or_ep_split_is_preserved_on_maxwell(self):
+        caps = {0: 52, 1: 52, 2: 52}
+        with mock.patch.object(inkling_kind, "probe", return_value=None), \
+                mock.patch.object(inkling_kind, "_gpu_compute_caps", return_value=caps), \
+                mock.patch.object(inkling_kind, "_gpu_descriptors", return_value=[]):
+            cfg = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1], "args": list(self.BASE) + ["--layer-split", "auto"]}
+            args = inkling_kind.engine_args(cfg, "x", announce=False)
+            self.assertEqual(args[args.index("--layer-split") + 1], "auto")
+            self.assertNotIn("--ep-split", args)
+            cfg_user = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1], "args": list(self.BASE),
+                        "user_args": ["--layer-split", "auto"]}
+            args_user = inkling_kind.engine_args(cfg_user, "x", announce=False)
+            self.assertEqual(args_user[args_user.index("--layer-split") + 1], "auto")
+            self.assertNotIn("--ep-split", args_user)
+            cfg_ep = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1, 2],
+                      "args": list(self.BASE) + ["--ep-split", "0.5"]}
+            args_ep = inkling_kind.engine_args(cfg_ep, "x", announce=False)
+            self.assertEqual(args_ep[args_ep.index("--ep-split") + 1], "0.5")
+            self.assertNotIn("--layer-split", args_ep)
+            cfg_custom = {"arch": "inkling2_loop", "backend": "cuda", "gpu": [0, 1], "layer_split": "18",
+                          "args": list(self.BASE)}
+            args_custom = inkling_kind.engine_args(cfg_custom, "x", announce=False)
+            self.assertEqual(args_custom[args_custom.index("--layer-split") + 1], "18")
+            self.assertNotIn("--ep-split", args_custom)
+            # HIP/SYCL multi-GPU stay untouched even if cards report Maxwell-like caps
+            cfg_hip = {"arch": "inkling2_loop", "backend": "hip", "gpu": [0, 1], "args": list(self.BASE)}
+            args_hip = inkling_kind.engine_args(cfg_hip, "x", announce=False)
+            self.assertNotIn("--layer-split", args_hip)
+            self.assertNotIn("--ep-split", args_hip)
+
 
 class SyclEnvAndRolesTests(unittest.TestCase):
     def test_ordered_gpus_sycl_skips_nvidia_speed_scores(self):

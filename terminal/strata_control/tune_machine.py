@@ -74,24 +74,55 @@ def _run(argv: list[str], timeout: float = 10.0) -> str | None:
         return None
 
 
+def _compute_cap(raw: Any) -> int | None:
+    """Compute capability as one integer: ``5.2`` -> 52, ``52`` -> 52; None when the driver did not say."""
+    try:
+        text = str(raw).strip()
+        if not text or text.upper() == "N/A":
+            return None
+        if "." in text:
+            major, minor = text.split(".", 1)
+            return int(major) * 10 + int(minor)
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _nvidia_cards(text: str | None, *, with_cap: bool) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    wanted = 6 if with_cap else 5
+    for line in (text or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < wanted:
+            continue
+        try:
+            card = {"vendor": "nvidia", "index": int(parts[0]), "name": parts[1],
+                    "vram_total_mib": int(float(parts[2])), "vram_used_mib": int(float(parts[3])),
+                    "driver": parts[4], "compute_cap": None}
+        except ValueError:
+            continue
+        if with_cap:
+            card["compute_cap"] = _compute_cap(parts[5])
+        out.append(card)
+    return out
+
+
 def gpus() -> list[dict[str, Any]]:
     """Graphics cards with their memory: ``name``, ``vram_total_mib``, ``vram_used_mib`` (None when unreadable),
-    ``driver``, ``vendor``. NVIDIA through nvidia-smi, AMD through the kernel's sysfs files; Intel and Apple report
-    their name only where it is known, and leave the memory unreadable."""
+    ``driver``, ``vendor``, and for NVIDIA ``compute_cap`` (e.g. 52 for 5.2, None when unknown). NVIDIA through
+    nvidia-smi, AMD through the kernel's sysfs files; Intel and Apple report their name only where it is known,
+    and leave the memory unreadable."""
     out: list[dict[str, Any]] = []
     smi = shutil.which("nvidia-smi")
     if smi:
-        text = _run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version",
+        text = _run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version,compute_cap",
                      "--format=csv,noheader,nounits"])
-        for line in (text or "").splitlines():
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 5:
-                try:
-                    out.append({"vendor": "nvidia", "index": int(parts[0]), "name": parts[1],
-                                "vram_total_mib": int(float(parts[2])), "vram_used_mib": int(float(parts[3])),
-                                "driver": parts[4]})
-                except ValueError:
-                    continue
+        cards = _nvidia_cards(text, with_cap=True)
+        if not cards:
+            text = _run([smi, "--query-gpu=index,name,memory.total,memory.used,driver_version",
+                         "--format=csv,noheader,nounits"])
+            cards = _nvidia_cards(text, with_cap=False)
+        out.extend(cards)
     if not out and sys.platform.startswith("linux"):
         base = Path("/sys/class/drm")
         if base.is_dir():
@@ -115,6 +146,106 @@ def gpus() -> list[dict[str, Any]]:
                             "vram_total_mib": total, "vram_used_mib": used, "driver": None})
                 index += 1
     return out
+
+
+def gpu_hardware() -> list[dict[str, Any]]:
+    """Per-GPU hardware descriptors for planning: NVIDIA cards probed through the CUDA driver API
+    (SM count, CUDA cores, max clocks, memory clock/bus width/bandwidth, VRAM, P2P matrix) numbered in
+    PCI bus order (same as nvidia-smi/child_env), falling back to ``gpus()`` when libcuda is unavailable."""
+    code = r"""
+import ctypes, json, os, sys
+os.environ.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+lib = ctypes.CDLL('nvcuda.dll' if os.name == 'nt' else 'libcuda.so.1')
+if lib.cuInit(0) != 0: raise SystemExit(1)
+n = ctypes.c_int()
+if lib.cuDeviceGetCount(ctypes.byref(n)) != 0: raise SystemExit(1)
+def attr(dev, a):
+    v = ctypes.c_int()
+    if lib.cuDeviceGetAttribute(ctypes.byref(v), a, dev) != 0: return 0
+    return v.value
+try:
+    total_fn = lib.cuDeviceTotalMem_v2
+except AttributeError:
+    total_fn = lib.cuDeviceTotalMem
+total_fn.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_int]
+out = []
+for i in range(n.value):
+    d = ctypes.c_int()
+    if lib.cuDeviceGet(ctypes.byref(d), i) != 0: continue
+    name = ctypes.create_string_buffer(256)
+    lib.cuDeviceGetName(name, 256, d)
+    total = ctypes.c_uint64()
+    total_fn(ctypes.byref(total), d)
+    free_b = None
+    ctx = ctypes.c_void_p()
+    if lib.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), d) == 0:
+        try:
+            if lib.cuCtxPushCurrent_v2(ctx) == 0:
+                try:
+                    fr, tot2 = ctypes.c_uint64(), ctypes.c_uint64()
+                    if lib.cuMemGetInfo_v2(ctypes.byref(fr), ctypes.byref(tot2)) == 0:
+                        free_b = int(fr.value)
+                finally:
+                    popped = ctypes.c_void_p()
+                    lib.cuCtxPopCurrent_v2(ctypes.byref(popped))
+        finally:
+            lib.cuDevicePrimaryCtxRelease(d)
+    g = {
+        'index': i, 'name': name.value.decode('utf-8', 'replace'), 'vendor': 'nvidia',
+        'compute_cap': attr(d, 75) * 10 + attr(d, 76),
+        'sm_count': attr(d, 16), 'clock_mhz': attr(d, 13) / 1000.0,
+        'memory_clock_mhz': attr(d, 36) / 1000.0, 'bus_width_bits': attr(d, 37),
+        'total_vram_bytes': int(total.value),
+    }
+    if free_b is not None:
+        g['free_vram_bytes'] = free_b
+    out.append(g)
+p2p = [[0] * len(out) for _ in out]
+for i in range(len(out)):
+    for j in range(len(out)):
+        if i == j: p2p[i][j] = 1; continue
+        can = ctypes.c_int()
+        dev_i, dev_j = ctypes.c_int(), ctypes.c_int()
+        lib.cuDeviceGet(ctypes.byref(dev_i), i); lib.cuDeviceGet(ctypes.byref(dev_j), j)
+        if lib.cuDeviceCanAccessPeer(ctypes.byref(can), dev_i, dev_j) == 0:
+            p2p[i][j] = 1 if can.value else 0
+for g in out: g['p2p'] = p2p
+print(json.dumps(out))
+"""
+    try:
+        env = dict(os.environ)
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, stdin=subprocess.DEVNULL,
+                           text=True, timeout=30, env=env)
+        data = json.loads(r.stdout.strip().splitlines()[-1]) if (getattr(r, "returncode", 0) == 0 and r.stdout.strip()) else None
+        if isinstance(data, list) and data:
+            try:                                              # free/used VRAM from nvidia-smi (same PCI order)
+                smi = {int(g["index"]): g for g in gpus() if "index" in g}
+                for d in data:
+                    g = smi.get(int(d.get("index", -1)))
+                    if not g:
+                        continue
+                    total = g.get("vram_total_mib")
+                    used = g.get("vram_used_mib")
+                    if total is not None:
+                        d["total_vram_mib"] = total
+                        if d.get("total_vram_bytes") is None:
+                            d["total_vram_bytes"] = int(total) * MIB
+                    if used is not None:
+                        d["vram_used_mib"] = used
+                        if total is not None:
+                            d["free_vram_mib"] = max(0, int(total) - int(used))
+                            d["free_vram_bytes"] = int(d["free_vram_mib"]) * MIB
+            except Exception:                                 # noqa: BLE001 - optional enrichment
+                pass
+            return data
+    except Exception:  # noqa: BLE001 - a probe must not raise
+        pass
+    try:
+        return gpus()
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def gpu_used_mib(indexes: list[int] | None = None) -> int | None:
