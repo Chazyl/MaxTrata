@@ -183,6 +183,33 @@ Tested configuration:
 | Quadro M5000 | 0 | 8 GB | 2048 | 211.5 GB/s | 5.2 |
 | Quadro M2000 | 1, 2 | 4 GB each | 768 | 105.7 GB/s | 5.2 |
 
+### All NVIDIA compute-5.2 (sm_52) GPUs
+
+The build targets CUDA compute capability **5.2** (second-generation Maxwell,
+GM200/GM204/GM206). NVIDIA's sm_52 hardware list:
+
+- **GeForce desktop:** GeForce GTX TITAN X, GTX 980 Ti, GTX 980, GTX 970,
+  GTX 960, GTX 950 (including GM206-based OEM variants)
+- **GeForce notebook:** GeForce GTX 980 (notebook), GTX 980M, GTX 970M,
+  GTX 965M, GeForce 910M
+- **Quadro desktop:** Quadro M6000 24GB, Quadro M6000, Quadro M5000,
+  Quadro M4000, Quadro M2000
+- **Quadro notebook:** Quadro M5500M, Quadro M2200, Quadro M620
+- **Tesla / data center:** Tesla M40, Tesla M60 (and Tesla M4, Tesla M6)
+- **vGPU / OEM boards** built on the same GM200/GM204/GM206 chips, such as
+  GRID M60-1Q/4A/8Q and GRID M6-8Q
+
+**Physically tested here:** Quadro M5000 (8 GB) and Quadro M2000 (4 GB).
+Other sm_52 cards use the same build and adaptive planner, but are not
+individually validated; they still need enough combined VRAM/system RAM for
+the model and K/V cache. Run `--gpu-probe` to confirm your card reports
+compute capability 5.2.
+
+**Not supported by this build:** the other Maxwell tiers — SM 5.0 (for example
+GTX 750/750 Ti, GTX 950M/960M, Quadro M1200/M520/M2000M) and SM 5.3 (Jetson
+Nano). Unlisted OEM/mobile boards should be checked with `--gpu-probe` rather
+than assumed.
+
 The planner reads each card's properties at start (SM count, clock, CUDA cores,
 memory size, memory clock/bus, P2P matrix). It reports a `hardware plan:` line.
 Validated on the 1 M5000 + 2 M2000 rig with 1, 2, and 3 selected GPUs, including
