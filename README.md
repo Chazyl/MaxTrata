@@ -124,15 +124,15 @@ Against stock Strata defaults, MaxTrata is **2.4× / 3.1× / 3.5×** faster.
   `--gpus 0,1,2 --ep-split 0.28`. CUDA index 0 is the M5000; indices 1/2 are
   the M2000s on this rig. Stock baseline used `--layer-split auto` for 3 GPUs
   and `--layer-split off --ep-split 0.28` for 2 GPUs.
-- Longer-context measurements and per-phase profiling are in
-  [docs/INKLING_MAXWELL.md](docs/INKLING_MAXWELL.md) and the project worklog.
+- Longer-context measurements and per-phase profiling are kept in the
+  development notes; this public tree contains the engine, tooling and tests.
 
 ## Quick start
 
 Requirements: Linux x86-64, CUDA 12.8/12.9 (CUDA 13 cannot compile Maxwell),
-CMake + Ninja, and enough RAM for host fallback. The requirements of the build
-are in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md); Maxwell-specific build
-and validation notes are in [docs/INKLING_MAXWELL.md](docs/INKLING_MAXWELL.md).
+CMake + Ninja, and enough RAM for host fallback. General build requirements are
+in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md); the Maxwell flags are
+shown below.
 
 ```sh
 git clone https://github.com/Chazyl/MaxTrata.git
@@ -203,8 +203,7 @@ benchmark pass.
   CUDA 901 error; draft-off works (hybrid host experts).
 - 4-GPU EP: planner/unit tests only, no physical four-card validation.
 - `--spec-check 32` still reports the pre-existing `DIFFERS` result from hybrid
-  nondeterminism; speculative-vs-plain tokens matched in the checked runs. See
-  [docs/INKLING_MAXWELL.md](docs/INKLING_MAXWELL.md#limits-and-caveats).
+  nondeterminism; speculative-vs-plain tokens matched in the checked runs.
 - FP8 K/V is opt-in and lossy; `--kv auto` stays FP16 by default.
 - Only Inkling 2 Mini SQ-10 is measured here. Other models, backends, vision,
   batched/multi-slot serving and contexts beyond the documented measurements are
@@ -221,8 +220,7 @@ benchmark pass.
   batched serving. These are not implemented yet.
 - **Opt-in by design:** hardware-specific behaviour (hotswap, placement
   overrides, FP8 K/V) remains opt-in and never changes upstream defaults outside
-  the Maxwell scope. See `docs/INKLING_MAXWELL.md` for every switch and its
-  measured effect.
+  the Maxwell scope.
 
 ## Credits and licence
 
