@@ -249,6 +249,16 @@ benchmark pass.
   overrides, FP8 K/V) remains opt-in and never changes upstream defaults outside
   the Maxwell scope.
 
+## Repository history
+
+- `be56693` — **Strata 0.1.71 fork baseline**: exact tree of upstream Strata
+  commit `8db8753d55850a1e36cf61db19faf8f08fa90f30`, rooted so this public
+  repository is self-contained and pushable.
+- `8b6e49e` — **MaxTrata engine**: one clean squash of the **349 commits**
+  developed since that fork point, containing code, build, tests, tooling and
+  licence changes (planning, docs, specs, reviews and logs excluded).
+- Later commits on this branch update this README.
+
 ## Credits and licence
 
 - MaxTrata is a fork of [Strata](https://github.com/Niko1221/Strata), MIT
