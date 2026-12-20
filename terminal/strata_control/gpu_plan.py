@@ -329,7 +329,9 @@ def plan_gpus(gpus: list[dict] | None, *, model_gb: float | None = None, dense_g
     if n <= 1:
         return {"mode": "single", "n_gpus": max(1, n), "weights": weights[:max(1, n)],
                 "flags": [], "p2p": pmat[:1] if pmat else [], "fallback": None,
-                "placements": [], "reason": "one GPU", "preserved_flags": ([f"--gpus {explicit_gpus}"] if explicit_gpus else [])}
+                "placements": [], "reason": "one GPU",
+                "preserved_flags": ([f"--gpus {explicit_gpus}"] if explicit_gpus else []),
+                "prefill_gpu": gpu_prefill_info(descs[:1], layer_split=False)}
 
     same_cc = all(d["cc"] == descs[0]["cc"] for d in descs)
     ep_ok = same_cc and descs[0]["cc"] in ep_archs
@@ -432,7 +434,190 @@ def plan_gpus(gpus: list[dict] | None, *, model_gb: float | None = None, dense_g
         "preserved_flags": preserved,
         "reason": reason,
         "windows": bool(windows),
+        "prefill_gpu": gpu_prefill_info(descs[:1] if mode in ("single", "layer_split") else descs,
+                                        layer_split=(mode == "layer_split")),
     }
+
+
+CPU_PREFILL_MIN_CORES = 4
+CPU_PREFILL_MIN_BANDWIDTH_GBPS = 4.0
+CPU_PREFILL_MIN_RAM_BYTES = 1 << 30
+CPU_PREFILL_MIN_HOST_EXPERT_BYTES = 64 << 20
+CPU_PREFILL_MIN_HOST_EXPERT_SHARE = 0.01
+CPU_PREFILL_MIN_EXPECTED_GAIN_PCT = 1.75
+GPU_PREFILL_CAPACITY_REF = 2.12
+GPU_PREFILL_DEFAULT_CAPACITY = 4.0
+CPU_PREFILL_REF_CPU_RATE = 3.0
+CPU_PREFILL_LOAD_BUDGET = 0.45
+CPU_PREFILL_GAIN_SCALE = 4.0
+
+
+def gpu_prefill_info(gpus: Any = None, *, layer_split: bool = False) -> dict[str, Any]:
+    """GPU work capacity for CPU-prefill planning (mirror of InkGpuPrefillInfo)."""
+    if isinstance(gpus, dict):
+        if "capacity" in gpus and "compute_gflops" in gpus:
+            out = dict(gpus)
+            out["layer_split"] = bool(layer_split or out.get("layer_split"))
+            out.setdefault("gpu_count", 1 if float(out.get("capacity") or 0) > 0 else 0)
+            out.setdefault("bandwidth_gbps", 0.0)
+            return out
+        gpus = [gpus]
+    descs: list[dict] = []
+    for g in gpus or []:
+        if not isinstance(g, dict):
+            continue
+        descs.append(g if ("compute_score" in g and "bandwidth_gbps" in g) else descriptor(g))
+    if not descs:
+        return {"gpu_count": 0, "layer_split": bool(layer_split), "compute_gflops": 0.0,
+                "bandwidth_gbps": 0.0, "capacity": GPU_PREFILL_DEFAULT_CAPACITY}
+    use = descs[:1] if layer_split else descs
+    cg = sum(float(d.get("compute_score") or 0.0) / 1.0e6 for d in use)
+    bw = sum(float(d.get("bandwidth_gbps") or 0.0) for d in use)
+    cap = math.sqrt(cg * (bw / 100.0)) if (cg > 0.0 and bw > 0.0) else GPU_PREFILL_DEFAULT_CAPACITY
+    return {"gpu_count": len(use), "layer_split": bool(layer_split), "compute_gflops": round(cg, 4),
+            "bandwidth_gbps": round(bw, 2), "capacity": round(cap, 4)}
+
+
+def _cpu_gain(cpu_rate: float, share: float, host_share: float, gpu_capacity: float) -> tuple[float, float]:
+    weakness = min(4.0, GPU_PREFILL_CAPACITY_REF / max(0.25, gpu_capacity))
+    load = share * host_share * gpu_capacity * CPU_PREFILL_REF_CPU_RATE / max(0.1, cpu_rate)
+    load_ratio = load / CPU_PREFILL_LOAD_BUDGET
+    saturation = max(0.0, 1.0 - load_ratio)
+    gain = min(8.0, max(0.0, CPU_PREFILL_GAIN_SCALE * host_share * cpu_rate * weakness * saturation))
+    return gain, load_ratio
+
+
+def cpu_prefill_plan(cpu: dict | None, residency: dict | None, *, mode: str = "auto",
+                     gpu: Any = None) -> dict[str, Any]:
+    """Mirror the engine's pure CPU-prefill decision (strata/core/ink_cpu_plan.hpp).
+
+    ``cpu``: logical/logical_cores, avx2/avx512/isa, bandwidth_gbps, ram_available_bytes
+    or ram_available_gib.  ``residency``: host_expert_bytes/host_experts, total_expert_bytes,
+    host_kv_bytes.  Returns a JSON-friendly plan with the same thresholds and reasons.
+    """
+    c = cpu if isinstance(cpu, dict) else {}
+    r = residency if isinstance(residency, dict) else {}
+    logical = int(_num(c, "logical_cores", "logical", "cores") or 0)
+    physical = int(_num(c, "physical_cores", "physical") or logical)
+    isa = str(c.get("isa") or "").lower()
+    avx2 = bool(c.get("avx2")) or isa in ("avx2", "avx512")
+    avx512 = bool(c.get("avx512")) or isa == "avx512"
+    bw = float(_num(c, "bandwidth_gbps", "memory_bandwidth_gbps") or 0.0)
+    ram_avail = _num(c, "ram_available_bytes")
+    if ram_avail is None:
+        gb = _num(c, "ram_available_gib", "ram_available_gb")
+        ram_avail = float(gb or 0.0) * float(1 << 30)
+    ram_total = _num(c, "ram_total_bytes")
+    if ram_total is None:
+        gb_t = _num(c, "ram_total_gib", "ram_total_gb")
+        ram_total = float(gb_t or 0.0) * float(1 << 30)
+    host_bytes = float(_num(r, "host_expert_bytes", "host_experts_bytes") or 0.0)
+    host_experts = int(_num(r, "host_experts", "host_expert_count") or 0)
+    total_e = float(_num(r, "total_expert_bytes") or 0.0)
+    host_kv = float(_num(r, "host_kv_bytes") or 0.0)
+    if host_bytes <= 0 and isinstance(r.get("host_experts_gb"), (int, float)):
+        host_bytes = float(r["host_experts_gb"]) * float(1 << 30)
+    if total_e <= 0 and isinstance(r.get("total_experts_gb"), (int, float)):
+        total_e = float(r["total_experts_gb"]) * float(1 << 30)
+
+    has_host_experts = host_experts > 0 or host_bytes > 0
+    has_host_kv = host_kv > 0
+    residency_ok = has_host_experts or has_host_kv
+    has_simd = avx2 or avx512
+    cpu_ok = has_simd and logical >= CPU_PREFILL_MIN_CORES and bw >= CPU_PREFILL_MIN_BANDWIDTH_GBPS
+    ram_ok = float(ram_avail or 0.0) >= float(CPU_PREFILL_MIN_RAM_BYTES)
+    layer_split = bool(gpu.get("layer_split")) if isinstance(gpu, dict) else False
+    ginfo = gpu_prefill_info(gpu, layer_split=layer_split)
+    plan: dict[str, Any] = {
+        "eligible": False, "enabled": False, "mode": "off", "reason": "",
+        "host_expert_share": 0.0, "expected_gain_pct": 0.0,
+        "residency_ok": residency_ok, "cpu_ok": cpu_ok, "ram_ok": ram_ok, "gain_ok": False,
+        "thresholds": {
+            "min_cores": CPU_PREFILL_MIN_CORES, "min_bandwidth_gbps": CPU_PREFILL_MIN_BANDWIDTH_GBPS,
+            "min_ram_bytes": CPU_PREFILL_MIN_RAM_BYTES,
+            "min_host_expert_bytes": CPU_PREFILL_MIN_HOST_EXPERT_BYTES,
+            "min_host_expert_share": CPU_PREFILL_MIN_HOST_EXPERT_SHARE,
+            "min_expected_gain_pct": CPU_PREFILL_MIN_EXPECTED_GAIN_PCT,
+        },
+        "cpu": {"model": str(c.get("model") or "unknown"), "logical_cores": logical,
+                "physical_cores": physical, "isa": "avx512" if avx512 else ("avx2" if avx2 else "scalar"),
+                "avx2": avx2, "avx512": avx512, "bandwidth_gbps": bw,
+                "ram_total_bytes": int(ram_total or 0), "ram_available_bytes": int(ram_avail or 0)},
+        "residency": {"host_experts": host_experts, "host_expert_bytes": int(host_bytes),
+                      "total_expert_bytes": int(total_e), "host_kv_bytes": int(host_kv),
+                      "has_host_experts": has_host_experts, "has_host_kv": has_host_kv},
+        "gpu": ginfo, "gpu_capacity": ginfo["capacity"], "cpu_load_ratio": 0.0,
+        "requested": mode,
+    }
+    if mode == "off":
+        plan["reason"] = "disabled by --cpu-prefill off"
+        return plan
+    if mode == "on":
+        if not has_host_experts:
+            plan["reason"] = "no host-resident experts"
+            return plan
+        if not has_simd or logical < CPU_PREFILL_MIN_CORES or float(ram_avail or 0.0) < (256 << 20):
+            plan["reason"] = "CPU cannot run the host-expert lane"
+            return plan
+        total = total_e if total_e > 0 else host_bytes
+        host_share = host_bytes / max(1.0, total)
+        if cpu_ok and ram_ok:
+            rate = (bw / 8.0) * math.sqrt(max(1, logical) / 16.0)
+            share = min(0.30, max(0.02, 0.08 * rate))
+            gain, load_ratio = _cpu_gain(rate, share, host_share, ginfo["capacity"])
+            plan["cpu_load_ratio"] = round(load_ratio, 4)
+        else:
+            # The engine forced-on path falls back to 0.25 when the auto plan did not compute a share.
+            gain = 0.0
+            share = 0.25
+        plan.update(eligible=True, enabled=True, gain_ok=True, mode="host_experts",
+                    host_expert_share=round(share, 4), expected_gain_pct=round(gain, 4),
+                    reason="forced by --cpu-prefill on")
+        return plan
+    if not residency_ok:
+        plan["reason"] = "all model and KV state resident in VRAM"
+        return plan
+    if not cpu_ok:
+        plan["reason"] = (f"CPU does not meet the prefill thresholds ({plan['cpu']['isa']} / {logical} cores / "
+                          f"{bw} GB/s; need AVX2 or AVX-512, {CPU_PREFILL_MIN_CORES}+ cores, "
+                          f"{CPU_PREFILL_MIN_BANDWIDTH_GBPS}+ GB/s)")
+        return plan
+    if not ram_ok:
+        plan["reason"] = "low available host RAM for CPU prefill staging buffers"
+        return plan
+    if has_host_experts:
+        total = total_e if total_e > 0 else host_bytes
+        host_share = host_bytes / max(1.0, total)
+        rate = (bw / 8.0) * math.sqrt(max(1, logical) / 16.0)
+        share = min(0.30, max(0.02, 0.08 * rate))
+        gain, load_ratio = _cpu_gain(rate, share, host_share, ginfo["capacity"])
+        plan.update(host_expert_share=round(share, 4), expected_gain_pct=round(gain, 4),
+                    cpu_load_ratio=round(load_ratio, 4), mode="host_experts")
+        gain_ok = (host_bytes >= CPU_PREFILL_MIN_HOST_EXPERT_BYTES and
+                   host_share >= CPU_PREFILL_MIN_HOST_EXPERT_SHARE and
+                   gain >= CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
+        plan["gain_ok"] = gain_ok
+        if not gain_ok:
+            plan["reason"] = "host expert work is below the expected-gain gate"
+            return plan
+        plan.update(eligible=True, enabled=True, reason="host-resident experts + capable CPU")
+        return plan
+    plan.update(eligible=False, enabled=False, mode="host_kv", gain_ok=False,
+                reason="host-resident KV only; CPU expert prefill does not apply")
+    return plan
+
+def explain_cpu_prefill(plan: dict) -> str:
+    """One-line plain text for a CPU-prefill plan."""
+    cpu = plan.get("cpu") or {}
+    res = plan.get("residency") or {}
+    state = "on" if plan.get("enabled") else "off"
+    gpu = plan.get("gpu") or {}
+    return (f"cpu-prefill {state} mode={plan.get('mode')} share={plan.get('host_expert_share', 0):.3f} | "
+            f"host_experts={res.get('host_experts', 0)} host_kv_bytes={res.get('host_kv_bytes', 0)} | "
+            f"cpu={cpu.get('isa')} cores={cpu.get('physical_cores')}/{cpu.get('logical_cores')} "
+            f"bw={cpu.get('bandwidth_gbps')} GB/s | gpu_cap={plan.get('gpu_capacity', 0):.2f} "
+            f"n={gpu.get('gpu_count', 0)} gain={plan.get('expected_gain_pct', 0):.2f}% "
+            f"load={plan.get('cpu_load_ratio', 0):.2f} | {plan.get('reason')}")
 
 
 def explain(plan: dict) -> str:

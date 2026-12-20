@@ -20,7 +20,7 @@ const bundle = async file => {
     setup(b) {
       b.onResolve({ filter: /^react(-dom)?(\/.*)?$|^\.\.?\/(Brand|ui|FirstRunLanguage|lib\/(i18n|client|download-eta|first-run-card|connect-only|store|router|format))$/ }, args => ({ path: args.path, namespace: 'stub' }));
       b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
-        contents: 'export const tr = s => s; export const useState = () => [null, () => {}]; export const useEffect = () => {}; export const useRef = () => ({ current: null }); export const useCallback = fn => fn; export const useMemo = fn => fn(); export const Brand = () => null; export const Bar = () => null; export const Btn = () => null; export const Icon = () => null; export const FirstRunLanguage = () => null; export const api = { get: async () => ({}) }; export const useDownloadEta = () => ""; export const megabytes = x => x; export const firstRunCard = () => null; export const connectOnly = async () => {}; export const completeSetupStep = async () => {}; export const openSetup = () => {}; export const setSettingsSection = () => {}; export const navigate = () => {}; export const jsx = () => null; export const jsxs = () => null; export const Fragment = Symbol("F"); export default {};',
+        contents: 'export const tr = s => s; export const useState = () => [null, () => {}]; export const useEffect = () => {}; export const useRef = () => ({ current: null }); export const useCallback = fn => fn; export const useMemo = fn => fn(); export const Brand = () => null; export const Bar = () => null; export const Btn = () => null; export const Icon = () => null; export const FirstRunLanguage = () => null; export const api = { get: async () => ({}) }; export const useDownloadEta = () => ""; export const megabytes = x => x; export const firstRunCard = () => null; export const intelProcessorGraphics = () => false; export const memoryWords = () => ""; export const connectOnly = async () => {}; export const completeSetupStep = async () => {}; export const openSetup = () => {}; export const setSettingsSection = () => {}; export const navigate = () => {}; export const jsx = () => null; export const jsxs = () => null; export const Fragment = Symbol("F"); export default {};',
         loader: 'js',
       }));
     },
@@ -136,6 +136,6 @@ test('host server wires shapeEngines, allows .strata local preview, and skips Qw
   assert.match(indexSrc, /shapeEngines/, '/api/control/status exposes shapeEngines');
 
   const nativeSrc = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
-  assert.match(nativeSrc, /!isHy4Family\(args\.family\)&&!isInklingFamily\(args\.family\)/, 'Inkling install skips Qwen engineStep and keeps default vision');
+  assert.match(nativeSrc, /\(!isHy4Family\(args\.family\)\|\|isHy4GgufModel\(args\.model\)\)&&!isInklingFamily\(args\.family\)&&!isLing32Family\(args\.family\)/, 'Inkling install skips Qwen engineStep and keeps default vision');
   assert.match(nativeSrc, /shapes:Array\.isArray\(engine\.shapes\)/, 'strata_status forwards shape engines to UI');
 });

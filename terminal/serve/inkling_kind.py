@@ -3,6 +3,8 @@ with native DSpark speculative drafting, on-demand in-process Vision, `--gpus 2`
 """
 from __future__ import annotations
 
+from typing import Any
+
 import os
 import sys
 from pathlib import Path
@@ -263,9 +265,9 @@ def _gpu_descriptors() -> list[dict]:
         return []
 
 
-def _gpu_plan_for_cfg(cfg: dict, *, windows: bool | None = None) -> dict | None:
+def _gpu_plan_for_cfg(cfg: dict, *, windows: bool | None = None, residency: dict | None = None) -> dict | None:
     """Hardware-aware plan for the selected CUDA cards, or None when the selection cannot be read."""
-    from strata_control import gpu_plan
+    from strata_control import gpu_plan, user_args
     from serve.server_parts.engines import gpu_list
     selected = gpu_list(cfg)
     if not selected:
@@ -278,7 +280,69 @@ def _gpu_plan_for_cfg(cfg: dict, *, windows: bool | None = None) -> dict | None:
         for d, i in zip(descs, selected):
             if d.get("compute_cap") is None and d.get("arch") is None and i in caps:
                 d["compute_cap"] = caps[i]
-    return gpu_plan.plan_gpus(descs, windows=(sys.platform == "win32" if windows is None else windows))
+    args = list(cfg.get("args") or [])
+    mine = user_args.capture(cfg)
+    if mine:
+        args = user_args.merge(args, mine)
+    def _arg_value(flag: str) -> str | None:
+        at = args.index(flag) if flag in args else -1
+        return str(args[at + 1]) if 0 <= at < len(args) - 1 else None
+    ls_val = _arg_value("--layer-split")
+    cfg_ls = cfg.get("layer_split")
+    if cfg_ls not in (None, "", "auto", "Auto", "AUTO"):
+        ls_val = str(cfg_ls)
+    ls_off = ls_val is not None and ls_val.strip().lower() in ("off", "none", "ep2")
+    explicit_layer_split = None if ls_val is None or ls_off else ls_val
+    explicit_ep_split = _arg_value("--ep-split")
+    model_gb = dense_gb = kv_gb = None
+    if isinstance(residency, dict):
+        total_e = float(residency.get("total_expert_bytes") or 0.0)
+        if total_e > 0:
+            model_gb = total_e / float(1 << 30)
+            model_bytes = float(residency.get("model_bytes") or 0.0)
+            dense_gb = max(0.0, (model_bytes - total_e) / float(1 << 30))
+            kv_gb = max(0.0, float(residency.get("host_kv_bytes") or 0.0) / float(1 << 30))
+        else:
+            dense_gb = kv_gb = None
+    kwargs: dict[str, Any] = {"windows": (sys.platform == "win32" if windows is None else windows)}
+    if explicit_layer_split:
+        kwargs["explicit_layer_split"] = explicit_layer_split
+    if ls_off:
+        kwargs["force"] = "ep"
+    if explicit_ep_split is not None:
+        kwargs["explicit_ep_split"] = explicit_ep_split
+    if model_gb is not None:
+        kwargs.update(model_gb=model_gb, dense_gb=dense_gb or 0.0, kv_gb=kv_gb or 0.0, reserve_gb=1.0)
+    return gpu_plan.plan_gpus(descs, **kwargs)
+
+
+def cpu_prefill_plan_for_cfg(cfg: dict, residency: dict | None = None, *, mode: str | None = None,
+                             cpu: dict | None = None, gpu: Any = None) -> dict:
+    """Product-side CPU-prefill eligibility for a CUDA run config (judged with the same thresholds as the engine)."""
+    from strata_control import gpu_plan, tune_machine
+    req = mode
+    if req is None:
+        raw = cfg.get("cpu_prefill")
+        if raw is True:
+            req = "on"
+        elif raw is False:
+            req = "off"
+        elif isinstance(raw, str) and raw in ("auto", "on", "off"):
+            req = raw
+        else:
+            req = "auto"
+    if cpu is None:
+        try:
+            cpu = tune_machine.cpu_hardware()
+        except Exception:  # noqa: BLE001
+            cpu = {}
+    if gpu is None:
+        try:
+            plan = _gpu_plan_for_cfg(cfg, residency=residency)
+            gpu = plan.get("prefill_gpu") if isinstance(plan, dict) else None
+        except Exception:  # noqa: BLE001
+            gpu = None
+    return gpu_plan.cpu_prefill_plan(cpu, residency, mode=req, gpu=gpu)
 
 
 def _maxwell_gpu_selection(cfg: dict) -> bool:
@@ -326,6 +390,14 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     n_gpus = len(gpu_list(cfg))
     is_cuda = cfg.get("backend") not in ("hip", "sycl", "metal", "cpu")
     mine_flags = {str(a) for a in (mine or ()) if str(a).startswith("--")}
+    if is_cuda and "--cpu-prefill" not in args and "--cpu-prefill" not in mine_flags:
+        cp = cfg.get("cpu_prefill")
+        if cp is True:
+            args += ["--cpu-prefill", "on"]
+        elif cp is False:
+            args += ["--cpu-prefill", "off"]
+        elif isinstance(cp, str) and cp in ("auto", "on", "off"):
+            args += ["--cpu-prefill", cp]
     if n_gpus >= 2:
         max_g = 4 if is_cuda else 2
         local_spec = _local_gpu_ordinals(n_gpus, max_g)
@@ -390,7 +462,77 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     args = fit_vision_reader(args, cfg, info, announce)
+    args = slot_cache_args(args, cfg, exe, announce)
+    args = conversation_cache_args(args, cfg, exe, announce)
     return args
+
+
+def conversation_cache_dir(args: list, environ=None) -> Path | None:
+    """The folder of the conversation cache for the model in `args` (--native): <Strata state folder>/conversations/<model file name>.  One folder per model, because the engine
+    removes the files of another model, engine build or K/V layout it finds in its folder (two packs would delete each other's conversations in a shared one)."""
+    try:
+        native = args[args.index("--native") + 1]
+    except (ValueError, IndexError):
+        return None
+    name = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in Path(str(native)).name)[:120].strip("._") or "model"
+    from strata_control import paths
+    return paths.state_base(environ) / "conversations" / name
+
+
+def conversation_cache_args(args: list, cfg: dict, exe: str | None, announce: bool = True, environ=None) -> list:
+    """0.2.25 item 1: `--conversation-cache-dir <state>/conversations/<model> --conversation-cache-gb N` for an Inkling engine that has the options, and only then.  On by default
+    (inkling_family.CONVERSATION_CACHE_DEFAULT_ON, cap CONVERSATION_CACHE_GB); the run config's "conversation_cache_gb" changes the cap, 0 turns it off.  An option already in the
+    arguments (the person's own) wins; an engine without the options (an older one refuses an option it does not know) is left alone."""
+    from strata_control import inkling_family
+    if "--conversation-cache-dir" in args or "--conversation-cache-gb" in args:
+        return args
+    if cfg.get("backend") in ("hip", "sycl", "metal", "cpu"):          # only the CUDA engine exports a conversation so far (the others print "cannot" and write nothing)
+        return args
+    gb = cfg.get("conversation_cache_gb")
+    if gb is None:
+        if not inkling_family.CONVERSATION_CACHE_DEFAULT_ON:
+            return args
+        gb = inkling_family.CONVERSATION_CACHE_GB
+    if isinstance(gb, bool) or not isinstance(gb, (int, float)) or gb <= 0:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--conversation-cache-dir" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        return args
+    d = conversation_cache_dir(args, environ)
+    if d is None:
+        return args
+    try:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        return args
+    if announce:
+        print(f"[strata] conversation cache on disk: up to {gb:g} GB in {d} (a chat continues after a restart; \"conversation_cache_gb\": 0 turns it off)", flush=True)
+    return args + ["--conversation-cache-dir", str(d), "--conversation-cache-gb", f"{gb:g}"]
+
+
+def slot_cache_args(args: list, cfg: dict, exe: str | None, announce: bool = True) -> list:
+    """#7620: the run config's "slot_cache_mib" (host RAM for conversations the engine parks instead of overwriting, MiB; 0 / absent = off, the default) as
+    `--slot-cache-mib N`, only for an engine that has the option (an older one refuses an option it does not know): the flag's name is looked for in the
+    program, as effort_end_args does for --tail-role-token.  An option already in the arguments (the person's own) wins."""
+    mib = cfg.get("slot_cache_mib")
+    if isinstance(mib, bool) or not isinstance(mib, int) or mib <= 0 or "--slot-cache-mib" in args:
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--slot-cache-mib" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        if announce:
+            print('[strata] "slot_cache_mib" is set, but this engine has no --slot-cache-mib: conversations are not parked (update Strata)', flush=True)
+        return args
+    if announce:
+        print(f"[strata] slot cache: up to {mib} MiB of RAM keep a conversation the engine would overwrite (a title, a summary, a helper), and put it back", flush=True)
+    return args + ["--slot-cache-mib", str(mib)]
 
 
 def detected_reader(cfg: dict) -> tuple[str | None, float]:

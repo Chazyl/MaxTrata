@@ -7,6 +7,7 @@
 #   BUILD_VISION=0 engine/spark/build_engine.sh     # text only (faster)
 #   ARCHS="121" OUT=/tmp/eng JOBS=8 engine/spark/build_engine.sh
 #   SHAPE=q4_lite engine/spark/build_engine.sh      # the engine of a model shape (tools/packaging/shape_build.sh)
+#   SHAPE=nemochonk engine/spark/build_engine.sh    # standalone NemoChonk-Nano-95B-A7B CUDA engine (strata-nemochonk)
 #   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   more configure arguments for the engine build
 #
 # The result is the folder setup.py keeps a ready-made engine in: copy it to Strata/engine on the Spark and run
@@ -23,8 +24,6 @@ vision_dir=${BUILD_VISION_DIR:-$repo/build-vision-spark}
 jobs=${JOBS:-$(nproc)}
 py=${PYTHON:-python3}
 cmake=${CMAKE:-cmake}
-llama=${STRATA_GGML_DIR:-}     # an override: a llama.cpp checkout to take ggml from (kept for two releases); empty: the vendored engine/third_party/strata-ggml
-ggml=""; [ -z "$llama" ] || ggml="-DSTRATA_GGML_DIR=$llama"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-aarch64|Linux-arm64) ;;
@@ -43,8 +42,35 @@ case "$cudafull" in
   13.*) echo "build_engine.sh: note: CUDA $cudafull has not been tried for this build; 13.0 is the release toolkit" >&2 ;;
   *) echo "build_engine.sh: needs the CUDA 13 toolkit (nvcc here: ${cudafull:-missing})" >&2; exit 2 ;;
 esac
-. "$repo/tools/packaging/shape_build.sh"; shape_setup "$repo"
 . "$repo/tools/packaging/symbols_build.sh"   # sym_cmake: -DSTRATA_KEEP_SYMBOLS=ON (the symbol files are split off by the package script, tools/packaging/build_cuda_linux_aarch64.sh)
+
+ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' "$repo/engine/CMakeLists.txt" | head -1)
+
+if [ "${SHAPE:-}" = "nemochonk" ]; then
+  # SHAPE=nemochonk: standalone NemoChonk-Nano-95B-A7B CUDA engine (`strata-nemochonk`) for DGX Spark (sm_121, Linux-aarch64)
+  # The tree's CMake (engine/src/nemochonk) takes CMAKE_CUDA_ARCHITECTURES; the GB10 needs 121a (the family-specific "a" target:
+  # block-scaled MMA, mxf8f6f4).  ARCHS=121 would build the plain sm_121 target.
+  cd "$repo"
+  nc_archs=${ARCHS:-121a}
+  "$cmake" -G Ninja -S engine/src/nemochonk -B "$build" -DCMAKE_BUILD_TYPE=Release \
+      "-DCMAKE_CUDA_ARCHITECTURES=$nc_archs" \
+      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
+      ${STRATA_CMAKE_EXTRA:-} $sym_cmake
+  # strata-nemochonk: the --serve / HTTP engine; ncx: the .strata v3.1 pack runtime (loader, tiers, codec-aware experts)
+  "$cmake" --build "$build" --target strata-nemochonk ncx -j "$jobs"
+
+  rm -rf "$out"
+  mkdir -p "$out"
+  cp "$build/strata-nemochonk" "$build/ncx" "$out/"
+  "$py" tools/packaging/collect_libs.py --binary "$build/strata-nemochonk" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
+  "$py" tools/packaging/collect_libs.py --binary "$build/ncx" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
+  echo "{\"version\": \"$ver\", \"shape\": \"nemochonk\", \"binary\": \"strata-nemochonk\", \"binaries\": [\"strata-nemochonk\", \"ncx\"], \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$nc_archs\", \"cuda\": \"$cudafull\"}" > "$out/BUILD.json"
+  "$out/strata-nemochonk" --version
+  echo "built: $out"
+  exit 0
+fi
+
+. "$repo/tools/packaging/shape_build.sh"; shape_setup "$repo"
 
 real=""; for a in $(echo "$archs" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}
 last=$(echo "$archs" | tr ';,' '  ' | awk '{print $NF}')
@@ -52,7 +78,7 @@ cd "$repo"
 "$cmake" -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
     -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
-    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $ggml ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
+    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
 # without llama.cpp's MMQ, as the x86 release builds since 0.2.14 (the MMQ build path left the tree in 0.2.16).
 # Such a build turns Strata's fused prompt kernels on for every layer they cover (engine/src/prefill/prefill.cpp, own_only_switches.hpp), on the
 # GB10 too: IQ3_S, UD-IQ4_XS and UD-Q4_K_XL ran 48 of 48 layers on them on a GB10 (par/RESULTS-SPARK-R1.md, 11-14 / 11-15), the rest
@@ -65,8 +91,11 @@ targets=$(engine_targets "$cmake" "$build")
 # shellcheck disable=SC2086
 "$cmake" --build "$build" --target $targets -j "$jobs"
 
+# SHAPE=q4_lite: the package carries `strata` alone (one engine: owner decision 2026-12-14, AMD 2026-12-16); no script builds strata-q4-lite any more and package_engine.py
+# refuses it in every package.
+
 if [ "${BUILD_VISION:-1}" = 1 ]; then
-  # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source, STRATA_GGML_DIR does not reach it
+  # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
   "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
       -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON \
       "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $sym_cmake

@@ -49,6 +49,11 @@ class PlanModeTests(unittest.TestCase):
         self.assertEqual(p["mode"], "single")
         self.assertEqual(p["flags"], [])
         self.assertEqual(p["n_gpus"], 1)
+        self.assertEqual(p["prefill_gpu"]["gpu_count"], 1)
+        self.assertAlmostEqual(p["prefill_gpu"]["capacity"], 2.12, places=2)
+        forced_single = gpu_plan.plan_gpus([m5000(0), m2000(1), m2000(2)], force="single")
+        self.assertEqual(forced_single["prefill_gpu"]["gpu_count"], 1)
+        self.assertAlmostEqual(forced_single["prefill_gpu"]["capacity"], 2.12, places=2)
 
     def test_two_m5000_symmetric_ep(self):
         cards = [m5000(0), m5000(1)]
@@ -190,6 +195,178 @@ class PlanModeTests(unittest.TestCase):
         text = gpu_plan.explain(p)
         self.assertIn("expert-parallel on 2 GPU", text)
         self.assertIn("p2p", text)
+
+
+class CpuPrefillPlanTests(unittest.TestCase):
+    def z440_cpu(self, **kw):
+        cpu = {"model": "Xeon E5-2673 v4", "logical_cores": 40, "physical_cores": 20,
+               "avx2": True, "avx512": False, "bandwidth_gbps": 15.5,
+               "ram_available_bytes": int(14.0 * (1 << 30))}
+        cpu.update(kw)
+        return cpu
+
+    def host_residency(self, **kw):
+        res = {"host_experts": 1407, "host_expert_bytes": int(3.51 * (1 << 30)),
+               "total_expert_bytes": int(8.01 * (1 << 30)), "host_kv_bytes": 0}
+        res.update(kw)
+        return res
+
+    def test_all_vram_is_off(self):
+        p = gpu_plan.cpu_prefill_plan(self.z440_cpu(), {"host_experts": 0, "host_expert_bytes": 0, "host_kv_bytes": 0})
+        self.assertFalse(p["eligible"])
+        self.assertFalse(p["enabled"])
+        self.assertEqual(p["mode"], "off")
+        self.assertEqual(p["reason"], "all model and KV state resident in VRAM")
+
+    def test_z440_host_experts_do_not_pass_measured_gain_gate(self):
+        p = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency())
+        self.assertTrue(p["residency_ok"])
+        self.assertTrue(p["cpu_ok"])
+        self.assertTrue(p["ram_ok"])
+        self.assertFalse(p["gain_ok"])
+        self.assertFalse(p["enabled"])
+        self.assertEqual(p["mode"], "host_experts")
+        self.assertLess(p["expected_gain_pct"], gpu_plan.CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
+        self.assertEqual(p["reason"], "host expert work is below the expected-gain gate")
+        self.assertAlmostEqual(p["host_expert_share"], 0.245, places=3)
+
+    def test_strong_cpu_enables_host_experts(self):
+        cpu = self.z440_cpu(logical_cores=64, physical_cores=64, avx512=True, isa="avx512",
+                            bandwidth_gbps=60.0, ram_available_bytes=int(64 * (1 << 30)))
+        p = gpu_plan.cpu_prefill_plan(cpu, self.host_residency())
+        self.assertTrue(p["eligible"])
+        self.assertTrue(p["enabled"])
+        self.assertEqual(p["mode"], "host_experts")
+        self.assertGreaterEqual(p["expected_gain_pct"], gpu_plan.CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
+        self.assertEqual(p["host_expert_share"], 0.30)
+
+    def test_weak_cpu_low_ram_and_off_reasons(self):
+        weak = gpu_plan.cpu_prefill_plan(self.z440_cpu(logical_cores=2, avx2=False, bandwidth_gbps=2.0), self.host_residency())
+        self.assertFalse(weak["cpu_ok"])
+        self.assertFalse(weak["enabled"])
+        self.assertIn("CPU does not meet the prefill thresholds", weak["reason"])
+        low = gpu_plan.cpu_prefill_plan(self.z440_cpu(ram_available_bytes=256 << 20), self.host_residency())
+        self.assertFalse(low["ram_ok"])
+        self.assertEqual(low["reason"], "low available host RAM for CPU prefill staging buffers")
+        off = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), mode="off")
+        self.assertFalse(off["enabled"])
+        self.assertEqual(off["reason"], "disabled by --cpu-prefill off")
+
+    def test_host_kv_only_is_reported_off(self):
+        p = gpu_plan.cpu_prefill_plan(self.z440_cpu(), {"host_experts": 0, "host_expert_bytes": 0,
+                                                        "host_kv_bytes": 512 << 20})
+        self.assertFalse(p["eligible"])
+        self.assertFalse(p["enabled"])
+        self.assertEqual(p["mode"], "host_kv")
+        self.assertIn("CPU expert prefill does not apply", p["reason"])
+        self.assertIn("cpu-prefill off", gpu_plan.explain_cpu_prefill(p))
+
+    def test_forced_on_matches_engine_thresholds(self):
+        # Engine forced-on needs SIMD, >=4 logical cores and only 256 MiB RAM; no bandwidth floor.
+        low = self.z440_cpu(logical_cores=4, physical_cores=4, bandwidth_gbps=1.0,
+                            ram_available_bytes=512 << 20)
+        auto = gpu_plan.cpu_prefill_plan(low, self.host_residency(), mode="auto")
+        forced = gpu_plan.cpu_prefill_plan(low, self.host_residency(), mode="on")
+        self.assertFalse(auto["enabled"])
+        self.assertTrue(forced["enabled"])
+        self.assertEqual(forced["mode"], "host_experts")
+        self.assertEqual(forced["reason"], "forced by --cpu-prefill on")
+        self.assertEqual(forced["host_expert_share"], 0.25)
+        no_host = gpu_plan.cpu_prefill_plan(low, {"host_experts": 0, "host_expert_bytes": 0, "host_kv_bytes": 128 << 20}, mode="on")
+        self.assertFalse(no_host["enabled"])
+        self.assertEqual(no_host["reason"], "no host-resident experts")
+        no_ram = gpu_plan.cpu_prefill_plan(self.z440_cpu(ram_available_bytes=128 << 20), self.host_residency(), mode="on")
+        self.assertFalse(no_ram["enabled"])
+        self.assertEqual(no_ram["reason"], "CPU cannot run the host-expert lane")
+
+    def test_gpu_aware_gain_gate(self):
+        m5 = {"cc": 52, "sm_count": 16, "clock_mhz": 1038.0, "cuda_cores": 2048, "bandwidth_gbps": 211.52}
+        m2 = {"cc": 52, "sm_count": 6, "clock_mhz": 1162.5, "cuda_cores": 768, "bandwidth_gbps": 105.7}
+        p3 = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu=[m5, m2, m2])
+        self.assertFalse(p3["enabled"])
+        self.assertGreater(p3["gpu_capacity"], 4.0)
+        self.assertLess(p3["expected_gain_pct"], gpu_plan.CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
+        p5 = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu=[m5])
+        self.assertTrue(p5["enabled"])
+        self.assertGreaterEqual(p5["expected_gain_pct"], gpu_plan.CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
+        p2 = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu=[m2])
+        self.assertTrue(p2["enabled"])
+        pls = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu={"layer_split": True,
+                                           "compute_gflops": 0.8928, "bandwidth_gbps": 105.7, "capacity": 0.9714})
+        self.assertTrue(pls["enabled"])
+        heavy = self.host_residency(host_expert_bytes=int(6.51 * (1 << 30)))
+        ph = gpu_plan.cpu_prefill_plan(self.z440_cpu(), heavy, gpu=[m5])
+        self.assertFalse(ph["enabled"])
+        self.assertLess(ph["expected_gain_pct"], gpu_plan.CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
+        plan = gpu_plan.plan_gpus([m5, m2, m2])
+        self.assertIn("capacity", plan["prefill_gpu"])
+        self.assertGreater(plan["prefill_gpu"]["capacity"], 4.0)
+
+    def test_product_planner_topology_and_single_prefill_gpu(self):
+        from unittest import mock
+        from serve import inkling_kind
+        cards = [dict(m5000(0), vendor="nvidia"), dict(m2000(1), vendor="nvidia")]
+        with mock.patch.object(inkling_kind, "_gpu_descriptors", return_value=cards), \
+                mock.patch.object(inkling_kind, "_gpu_compute_caps", return_value={}):
+            ls = inkling_kind._gpu_plan_for_cfg({"backend": "cuda", "gpu": "0,1",
+                                                  "args": ["--layer-split", "auto"]})
+            self.assertEqual(ls["mode"], "layer_split")
+            self.assertTrue(ls["prefill_gpu"]["layer_split"])
+            self.assertEqual(ls["prefill_gpu"]["gpu_count"], 1)
+            self.assertAlmostEqual(ls["prefill_gpu"]["capacity"], 2.12, places=2)
+            ep = inkling_kind._gpu_plan_for_cfg({"backend": "cuda", "gpu": "0,1",
+                                                  "args": ["--ep-split", "0.5"]})
+            self.assertEqual(ep["mode"], "ep")
+            self.assertFalse(ep["prefill_gpu"]["layer_split"])
+            self.assertEqual(ep["prefill_gpu"]["gpu_count"], 2)
+            self.assertGreater(ep["prefill_gpu"]["capacity"], 3.0)
+            single = inkling_kind._gpu_plan_for_cfg({"backend": "cuda", "gpu": "0"}, residency=self.host_residency())
+            self.assertEqual(single["mode"], "single")
+            self.assertEqual(single["prefill_gpu"]["gpu_count"], 1)
+            p = inkling_kind.cpu_prefill_plan_for_cfg(
+                {"backend": "cuda", "gpu": "0"}, self.host_residency(), cpu=self.z440_cpu())
+            self.assertTrue(p["enabled"])
+            self.assertAlmostEqual(p["gpu_capacity"], 2.12, places=2)
+        m2cards = [dict(m2000(0), vendor="nvidia"), dict(m2000(1), vendor="nvidia")]
+        with mock.patch.object(inkling_kind, "_gpu_descriptors", return_value=m2cards), \
+                mock.patch.object(inkling_kind, "_gpu_compute_caps", return_value={}):
+            nofit = inkling_kind._gpu_plan_for_cfg({"backend": "cuda", "gpu": "0,1"},
+                                                    residency=self.host_residency())
+            self.assertEqual(nofit["mode"], "layer_split")
+            self.assertTrue(nofit["prefill_gpu"]["layer_split"])
+            self.assertEqual(nofit["prefill_gpu"]["gpu_count"], 1)
+            self.assertAlmostEqual(nofit["prefill_gpu"]["capacity"], 0.97, places=2)
+            forced_ep = inkling_kind._gpu_plan_for_cfg(
+                {"backend": "cuda", "gpu": "0,1", "args": ["--layer-split", "off"]},
+                residency=self.host_residency())
+            self.assertEqual(forced_ep["mode"], "ep")
+            self.assertFalse(forced_ep["prefill_gpu"]["layer_split"])
+            self.assertEqual(forced_ep["prefill_gpu"]["gpu_count"], 2)
+
+    def test_inkling_fit_wrapper(self):
+        from strata_control import inkling_fit
+        p = inkling_fit.plan_cpu_prefill(self.z440_cpu(), self.host_residency())
+        self.assertFalse(p["enabled"])
+        self.assertEqual(p["mode"], "host_experts")
+
+    def test_tune_machine_cpu_hardware_and_product_eligibility(self):
+        from unittest import mock
+        from strata_control import tune_machine
+        with mock.patch.object(tune_machine, "cpu", return_value={"model": "Xeon", "logical": 40, "physical": 20, "hybrid": False}), \
+                mock.patch.object(tune_machine, "memory", return_value={"total_mib": 22528, "available_mib": 14336}), \
+                mock.patch.object(tune_machine, "_cpu_isa", return_value=(True, False)), \
+                mock.patch.object(tune_machine, "_cpu_bandwidth_gbps", return_value=15.5):
+            hw = tune_machine.cpu_hardware()
+        self.assertEqual(hw["isa"], "avx2")
+        self.assertEqual(hw["physical"], 20)
+        self.assertAlmostEqual(hw["ram_available_gib"], 14.0)
+        from serve import inkling_kind
+        with mock.patch("strata_control.tune_machine.cpu_hardware", return_value=hw):
+            p = inkling_kind.cpu_prefill_plan_for_cfg({"backend": "cuda"}, self.host_residency())
+            forced = inkling_kind.cpu_prefill_plan_for_cfg({"backend": "cuda", "cpu_prefill": True}, self.host_residency())
+        self.assertFalse(p["enabled"])
+        self.assertEqual(p["mode"], "host_experts")
+        self.assertTrue(forced["enabled"])
 
 
 if __name__ == "__main__":

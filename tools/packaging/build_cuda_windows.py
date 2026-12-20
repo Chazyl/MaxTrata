@@ -18,7 +18,8 @@ Settings (environment, all optional):
   ARCHS               the architecture list instead of the variant's (semicolons, e.g. 120; the last one also gets PTX), as in build_cuda_linux.sh
   BUILD_JOBS          compile jobs (default 6: the CUDA compiler takes several GB of RAM per job)
   COMMIT              the source commit for the build id (default: git rev-parse HEAD; required in a tree without .git)
-  STRATA_GGML_DIR     a llama.cpp checkout to take ggml (and the reader's sources) from instead (an override, kept for two releases)
+  SHAPE               the engine of a model shape (SHAPE=q4_lite): configures -DSTRATA_GEOMETRY=<SHAPE>, checks `strata.exe --geometry`, packages it with
+                      package_engine.py --shape (its own component strata-q4-lite, next to the Strata engine), as tools/packaging/shape_build.sh does on Linux
 """
 from __future__ import annotations
 
@@ -34,6 +35,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_SRC = REPO / "engine"                      # the engine's sources: CMakeLists.txt is here since the 0.2.16 layout (the repository root has none)
 PACKAGING = REPO / "tools" / "packaging"          # the scripts this one runs: build_vision_windows.bat, package_engine.py, binary_deps.py
+sys.path.insert(0, str(PACKAGING))
+import kqp_fix  # noqa: E402  (the "kqp_fix" mark of BUILD.json)
 VARIANTS = {
     # variant: (CUDA version, archs, min driver, extra configure arguments)
     "cuda13": ("13.0", (75, 86, 89, 120), "580.65", []),
@@ -65,16 +68,27 @@ def parse_archs(text: str) -> tuple[int, ...]:
     return archs
 
 
-def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list[str], ggml_dir: str = "",
+def window_rows(extra: list[str]) -> int | None:
+    """The verify / batch window rows a configure line names (-DSTRATA_WINDOW_MAX_T=128 -> 128); None for the default
+    (unset or auto).  BUILD.json records it as "verify_max_t": the Control turns batched KQP on only for a package that says so."""
+    rows = None
+    for x in extra:
+        m = re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=(\d+)", x)
+        if m:
+            rows = int(m.group(1))
+        elif re.fullmatch(r"-DSTRATA_WINDOW_MAX_T(?::STRING)?=\S*", x):
+            rows = None
+    return rows
+
+
+def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list[str],
                    archs: tuple[int, ...] | None = None) -> list[str]:
     """The release's engine configure line (CMake defaults for everything it does not name)."""
     cu = cuda.as_posix()
     args = ["-G", "Ninja", "-S", str(src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON",
-            "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_PORTABLE=ON", *VARIANTS[variant][3],
+            "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_NATIVE_EXPERTS=ON", "-DSTRATA_PORTABLE=ON", "-DSTRATA_BUILD_HY4_FLASH=ON", *VARIANTS[variant][3],
             "-DCMAKE_CUDA_ARCHITECTURES=" + cuda_arch_list(archs or VARIANTS[variant][1]), "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cu,
             "-DCUDAToolkit_ROOT=" + cu]
-    if ggml_dir:
-        args.append("-DSTRATA_GGML_DIR=" + ggml_dir.replace("\\", "/"))
     if keep_symbols():
         args.append("-DSTRATA_KEEP_SYMBOLS=ON")        # /Z7 + /DEBUG (+ /OPT:REF /OPT:ICF): the machine code is the one without it; the PDBs are kept below
     return args + extra
@@ -171,6 +185,14 @@ def main(argv: list[str]) -> int:
     out = Path(os.environ.get("OUT") or src / ("out-engine-win-" + variant))
     jobs = os.environ.get("BUILD_JOBS") or "6"
     extra = (os.environ.get("STRATA_CMAKE_EXTRA") or "").split()
+    shape = os.environ.get("SHAPE", "")        # the engine of a model shape (SHAPE=q4_lite): its own component, as tools/packaging/shape_build.sh does on Linux
+    if shape:
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", shape):
+            fail("SHAPE=%s is not a geometry name (lower case, digits and _, like q4_lite)" % shape)
+        if not any(x.startswith("-DSTRATA_GEOMETRY") for x in extra):     # a header named there (a file made from the model's GGUF) has its own kGeometryName, checked below
+            if not (ENGINE_SRC / "include" / "strata" / "core" / "geometries" / (shape + ".hpp")).is_file():
+                fail("no header engine/include/strata/core/geometries/%s.hpp; name the model's header with STRATA_CMAKE_EXTRA=-DSTRATA_GEOMETRY_FILE=<path>" % shape)
+            extra.append("-DSTRATA_GEOMETRY=" + shape)
     version, commit = project_version(ENGINE_SRC), source_commit(src)
     cuda = find_cuda(variant)
     env = msvc_env()
@@ -178,11 +200,19 @@ def main(argv: list[str]) -> int:
     env["PATH"] = str(cuda / "bin") + os.pathsep + env.get("PATH", "")
     cmake = shutil.which("cmake", path=env["PATH"]) or fail("cmake not found")
 
-    run([cmake, *configure_args(ENGINE_SRC, build, variant, cuda, extra, os.environ.get("STRATA_GGML_DIR", ""), archs)], env)
+    run([cmake, *configure_args(ENGINE_SRC, build, variant, cuda, extra, archs)], env)
     targets = engine_targets(cmake, build, env)
     print("engine targets: " + " ".join(targets), flush=True)
     run([cmake, "--build", str(build), "-j", jobs, "--target", *targets], env)
-    symbols = Path(os.environ.get("SYMBOLS_DIR") or src / "symbols") / ("strata-engine-%s-windows-x86_64-cuda-%s" % (version, variant))
+    if shape:
+        named = subprocess.run([str(build / "strata.exe"), "--geometry"], capture_output=True, text=True, env=env, errors="replace").stdout.splitlines()
+        if (named[0].strip() if named else "") != shape:
+            fail("the engine built here says --geometry %r, not %r (the header's kGeometryName must be the shape's name)" % (named[0] if named else "", shape))
+        print("the engine is built for %s (strata.exe --geometry)" % shape, flush=True)
+    # One engine (owner decision 2026-12-14, release 0.2.32; AMD 2026-12-16, release 0.2.34): a CUDA package carries `strata` ALONE; no script builds strata-q4-lite any more
+    # and package_engine.py refuses it in every package (Q4LITE_PACKAGE_BACKENDS is empty).
+    sym_base = ("strata-" + shape.replace("_", "-")) if shape else "strata-engine"     # the same names as build_cuda_linux.sh
+    symbols = Path(os.environ.get("SYMBOLS_DIR") or src / "symbols") / ("%s-%s-windows-x86_64-cuda-%s" % (sym_base, version, variant))
     if keep_symbols():
         # the PDBs of the exes this package ships, copied out of the build folder before anything cleans it (never into the package)
         run([sys.executable, str(PACKAGING / "keep_symbols.py"), "pe", "--out", str(symbols), "--pdb-dir", str(build), "--require",
@@ -195,9 +225,13 @@ def main(argv: list[str]) -> int:
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
                 fail("the build made no %s" % name)
-        (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
-                                                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
-                                                      "portable": True}, indent=1), encoding="utf-8")
+        build_info = {"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
+                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0], "portable": True}
+        if window_rows(extra) is not None:              # a wide-window build (release 0.2.34 X4: q4_lite W=128): the Control's KQP default needs it
+            build_info["verify_max_t"] = window_rows(extra)
+        if kqp_fix.level("cuda", REPO) is not None:    # the source carries the KQP fixes (kqp_fix.py): the Control's KQP default needs the mark too
+            build_info[kqp_fix.KEY] = kqp_fix.level("cuda", REPO)
+        (stage / "BUILD.json").write_text(json.dumps(build_info, indent=1), encoding="utf-8")
         venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
         if keep_symbols():
             venv["STRATA_SYM_CMAKE"] = "-DSTRATA_KEEP_SYMBOLS=ON"
@@ -211,6 +245,10 @@ def main(argv: list[str]) -> int:
                *[x for a in archs for x in ("--arch", "sm_%d" % a)], "--arch", "compute_%d" % archs[-1], "--min-driver", "nvidia=" + mindriver,
                "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu),
                "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
+        if shape:
+            cmd += ["--shape", shape]
+            if os.environ.get("MIN_RUNTIME"):          # release 0.2.32 (one engine): the oldest Control that may install this shape package (shape_build.sh does the same on Linux)
+                cmd += ["--min-runtime", os.environ["MIN_RUNTIME"]]
         run(cmd, env)
     finally:
         shutil.rmtree(stage, ignore_errors=True)

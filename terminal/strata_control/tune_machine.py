@@ -326,6 +326,66 @@ def _windows_cores() -> tuple[int | None, bool]:
         return None, False
 
 
+def _cpu_isa() -> tuple[bool, bool]:
+    """(avx2, avx512) from the OS-visible CPU flags; False when unknown."""
+    flags: set[str] = set()
+    try:
+        if sys.platform.startswith("linux"):
+            text = Path("/proc/cpuinfo").read_text(errors="replace")
+            for line in text.splitlines():
+                if line.startswith("flags") and ":" in line:
+                    flags.update(line.split(":", 1)[1].split())
+                    break
+        elif sys.platform == "darwin":
+            flags.update((_run(["sysctl", "-n", "machdep.cpu.features"]) or "").lower().split())
+            flags.update((_run(["sysctl", "-n", "machdep.cpu.leaf7_features"]) or "").lower().split())
+    except Exception:  # noqa: BLE001
+        pass
+    return ("avx2" in flags), ("avx512f" in flags or "avx512" in flags)
+
+
+def _cpu_bandwidth_gbps() -> float:
+    """Crude streaming copy bandwidth (GB/s) through libc memmove; 0.0 when unavailable."""
+    try:
+        import ctypes
+        n = 32 * 1024 * 1024
+        src = ctypes.create_string_buffer(n)
+        dst = ctypes.create_string_buffer(n)
+        libc = ctypes.CDLL(None)
+        fn = libc.memmove
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        fn.restype = ctypes.c_void_p
+        best = 0.0
+        for _ in range(2):
+            t0 = time.perf_counter()
+            fn(ctypes.cast(dst, ctypes.c_void_p), ctypes.cast(src, ctypes.c_void_p), n)
+            dt = time.perf_counter() - t0
+            if dt > 0:
+                best = max(best, (2.0 * n) / dt / 1e9)
+        return round(best, 2)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def cpu_hardware(*, benchmark: bool = True) -> dict[str, Any]:
+    """CPU fields for the CPU-prefill planner: physical/logical cores, ISA, measured bandwidth and RAM."""
+    c = cpu()
+    avx2, avx512 = _cpu_isa()
+    mem = memory()
+    return {
+        "model": c.get("model") or "unknown",
+        "logical": int(c.get("logical") or 0),
+        "physical": int(c.get("physical") or c.get("logical") or 0),
+        "hybrid": bool(c.get("hybrid")),
+        "avx2": avx2,
+        "avx512": avx512,
+        "isa": "avx512" if avx512 else ("avx2" if avx2 else "scalar"),
+        "bandwidth_gbps": _cpu_bandwidth_gbps() if benchmark else 0.0,
+        "ram_total_gib": (mem.get("total_mib") or 0) / 1024.0,
+        "ram_available_gib": (mem.get("available_mib") or 0) / 1024.0,
+    }
+
+
 _last_cpu: tuple[float, int, int] | None = None
 
 

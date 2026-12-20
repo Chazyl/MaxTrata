@@ -67,6 +67,7 @@ public:
         state_.assign((size_t)n_keys, kOut);
         slot_of_.assign((size_t)n_keys, -1);
         owner_ = slot_owner;
+        alive_.assign(owner_.size(), 1);
         n_pinned_ = 0;
         for (int k : pinned) {
             if (k >= 0 && k < n_keys && state_[(size_t)k] == kOut) { state_[(size_t)k] = kPinned; ++n_pinned_; }
@@ -83,6 +84,26 @@ public:
         if (resident <= 0) return 0;
         const int n = (int)((double)resident * (double)std::max(0.0f, std::min(0.75f, pin_frac)));
         return std::max(1, n);
+    }
+
+    // A slot whose memory the card gives up (the K/V grew into it) is switched off: its expert is out (the key is returned, -1 when it was
+    // empty) and no round puts anything there until revive_slot (the memory is back; the slot starts empty and the next rounds fill it).
+    int kill_slot(int s) {
+        if (s < 0 || s >= (int)owner_.size() || !alive_[(size_t)s]) return -1;
+        const int k = owner_[(size_t)s];
+        if (k >= 0) { state_[(size_t)k] = kOut; slot_of_[(size_t)k] = -1; }
+        owner_[(size_t)s] = -1;
+        alive_[(size_t)s] = 0;
+        return k;
+    }
+    void revive_slot(int s) {
+        if (s >= 0 && s < (int)owner_.size()) alive_[(size_t)s] = 1;
+    }
+    bool slot_alive(int s) const { return s >= 0 && s < (int)alive_.size() && alive_[(size_t)s]; }
+    int n_alive_slots() const {
+        int n = 0;
+        for (uint8_t a : alive_) n += a ? 1 : 0;
+        return n;
     }
 
     bool resident(int key) const { return key >= 0 && key < n_keys_ && state_[(size_t)key] != kOut; }
@@ -128,6 +149,7 @@ public:
             // coldest movable slots first (empty slots count as usage -1: they take anything); fixed homes excluded
             std::vector<int> slots;
             for (int s = 0; s < (int)owner_.size(); ++s) {
+                if (!alive_[(size_t)s]) continue;
                 const int v = owner_[(size_t)s];
                 if (v < 0 || state_[(size_t)v] == kSlot) slots.push_back(s);
             }
@@ -168,6 +190,7 @@ private:
     std::vector<uint8_t> state_;
     std::vector<int> slot_of_;
     std::vector<int> owner_;
+    std::vector<uint8_t> alive_;   // per slot: 0 = switched off (its memory is not on the card)
 };
 
 }  // namespace strata::core

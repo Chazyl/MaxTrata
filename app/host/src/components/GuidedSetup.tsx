@@ -1,4 +1,5 @@
 import { tr } from '../lib/i18n';
+import { staleJobIds } from '../lib/onboarding-jobs';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { Brand } from './Brand';
 import { Btn, ErrorNotice, Icon, Select } from './ui';
@@ -20,14 +21,16 @@ import { FirstRunLanguage } from './FirstRunLanguage';
 import { DownloadParts } from './DownloadParts';
 import { EngineWarning } from './EngineWarning';
 import { OTHER_NOTE, PICK_NOTE, cardRoomGb, recommendedVersions } from '../lib/native-fit';
-import { nativeCatalogModels, catalogVersionLabel, startingChoice, HY4_FAMILY, INKLING_FAMILY } from '../lib/native-catalog';
+import { withoutUnofferedNemochonk } from '../lib/nemochonk-catalog';
+import { nemochonkPicturesDevice, nemochonkPicturesNote } from '../lib/nemochonk-pictures';
+import { nativeCatalogModels, catalogVersionLabel, isInklingPrimary, startingChoice, INKLING_FAMILY, ORNITH_FAMILY, NEMOCHONK_FAMILY, isNativeStrataFamily } from '../lib/native-catalog';
 type Choices = NonNullable<NonNullable<SetupState['choices']>['onboarding']>;
 function radioKeys(event: KeyboardEvent<HTMLDivElement>) { if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key))
     return; event.preventDefault(); const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')); const current = items.indexOf(event.target as HTMLButtonElement); const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + items.length) % items.length; items[next]?.focus(); items[next]?.click(); }
 const steps = ['Welcome', 'Your model', 'Prepare', 'Make it yours'];
 export function GuidedSetup() {
     const native = useNative(), setup = useStore(s => s.setup), hardware = useStore(s => s.hardware);
-    const families = nativeCatalogModels(native?.catalog?.families ?? []);
+    const families = withoutUnofferedNemochonk(nativeCatalogModels(native?.catalog?.families ?? []));
     const saved = !setup?.complete && !setup?.choices?.onboarding?.manual ? setup?.choices?.onboarding : undefined;
     const [step, setStep] = useState(saved?.manual || setup?.complete ? 1 : saved?.step ?? 1);
     /* Only what the person (or an earlier visit) chose is state. Until then the start is worked out from the catalog on every render: a model already
@@ -39,6 +42,7 @@ export function GuidedSetup() {
     const size = chosenSize || start?.size || '';
     /* 128K for every configuration unless the person picks another, on every card. The warning for a card
        it leaves little room on is under the chooser; nothing is lowered. */
+    const setupCard = [...(native?.hardware?.gpus ?? [])].filter(g => g.usable !== false).sort((x, y) => y.vram_gb - x.vram_gb)[0] ?? null;
     const topCardGb = Math.max(0, ...(native?.hardware?.gpus ?? []).filter(g => g.usable !== false).map(g => g.vram_gb));
     const [pickedContext, setContext] = useState<number | undefined>(saved?.context), [contextTouched, setContextTouched] = useState(false);
     const [vision, setVision] = useState(saved?.vision ?? true), [directory, setDirectory] = useState(saved?.directory ?? '');
@@ -57,7 +61,7 @@ export function GuidedSetup() {
     const [pending, setPending] = useState(false), [checkingPlan, setCheckingPlan] = useState(false), [error, setError] = useState(''), [calibrate, setCalibrate] = useState(saved?.calibrate ?? true);
     const writes = useRef(Promise.resolve()), leaving = useRef(false), saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null), titleRef = useRef<HTMLHeadingElement>(null);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0];
-    const isHy4Selected = selectedFamily?.family === HY4_FAMILY || selectedFamily?.family === INKLING_FAMILY;
+    const isHy4Selected = isNativeStrataFamily(selectedFamily?.family);
     const version = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const installed = native?.installed?.models.find(m => m.model === version?.id);
     const contextList = native?.catalog?.contexts ?? [131072];
@@ -141,6 +145,15 @@ export function GuidedSetup() {
         return () => { if (saveTimer.current)
             clearTimeout(saveTimer.current); };
     }, [step, family, size, context, vision, directory, profile, calibrate, installJobId, tuneJobId]);
+    /* #8619: a job id saved by an earlier run that the host no longer knows is dropped once, when the host first answers, so step 3 / 4 never waits on a job that is gone. */
+    const jobsChecked = useRef(false);
+    useEffect(() => {
+        if (jobsChecked.current || !native?.available) return;
+        jobsChecked.current = true;
+        const stale = staleJobIds({ installJobId, tuneJobId }, native.jobs, true);
+        if (stale.installJobId !== undefined) setInstallJobId('');
+        if (stale.tuneJobId !== undefined) setTuneJobId('');
+    }, [native?.available]);
     useEffect(() => {
         if (step === 3 && installJob?.state === 'done' && installed?.ready)
             void advance(4).catch(e => setError(e.message));
@@ -205,9 +218,16 @@ export function GuidedSetup() {
     const recommendedRows = recommendedVersions(selectedFamily?.sizes ?? [], native?.catalog?.recommendation);
     const recommendedCards = recommendedRows.map(x => x.v);
     const pickNote = (v: { id: string }) => recommendedRows.find(x => x.v.id === v.id && [PICK_NOTE, OTHER_NOTE].includes(x.r.note))?.r.note ?? '';
-    // The recommended four first, then a list with every other version (the Models page's version list); a family without a recommended set shows them all.
-    const cards = recommendedCards.length ? recommendedCards : selectedFamily?.sizes ?? [];
-    const others = recommendedCards.length ? (selectedFamily?.sizes ?? []).filter(v => !recommendedCards.includes(v)) : [];
+    // The primary choices as cards first, then a More versions dropdown with the rest.
+    const familySizes = selectedFamily?.sizes ?? [];
+    const cards = recommendedCards.length
+        ? recommendedCards
+        : selectedFamily?.family === INKLING_FAMILY
+            ? familySizes.filter(v => !v.custom && isInklingPrimary(v.model))
+            : selectedFamily?.family === 'qwen3.6'
+                ? familySizes.filter(v => !v.custom && v.sourceFamily !== ORNITH_FAMILY)
+                : familySizes;
+    const others = familySizes.filter(v => !cards.includes(v));
     /* A1: what is already on this computer, asked on the "Your model" step with the same plan the Prepare step reads (a look at the files' sizes, nothing is hashed or fetched), for the
        selected version and for each card, one after the other, so a version whose files are here says so on its card instead of showing a download size. Never blocks Continue;
        an error leaves that card as it was. */
@@ -269,7 +289,7 @@ export function GuidedSetup() {
      {tr(!isHy4Selected ? <><OnboardingResources profile={profile}/>
      <div className="onboard-resource-options" role="radiogroup" aria-label={tr("Computer resource preference")} onKeyDown={radioKeys}>{tr(([{ id: 'work', icon: 'computer', title: 'Leave room for my work', hint: 'Keeps 5-8 GB of memory free for other programs.', badge: 'Everyday choice' }, { id: 'performance', icon: 'bolt', title: 'Use full performance', hint: 'Focus this computer on your AI.', badge: '100% priority' }] as const).map(option => <button key={option.id} role="radio" tabIndex={profile === option.id ? 0 : -1} aria-checked={profile === option.id} data-selected={profile === option.id} onClick={() => setProfile(option.id)}><span className="onboard-resource-option-top"><span className="onboard-resource-option-icon"><Icon name={option.icon} size={22}/></span><span className="onboard-version-radio">{tr(profile === option.id ? <Icon name="check" size={12}/> : null)}</span></span><strong>{tr(option.title)}</strong><p>{tr(option.hint)}</p><small>{tr(option.badge)}</small></button>))}</div>
      <details className="onboard-resource-honesty"><summary>{tr("How resource sharing works")}</summary><p>{tr("We reserve GPU memory and limit CPU expert workers to leave headroom for other apps. Actual usage varies with your model. Model RAM requirements and system safety reserves still apply.")}</p></details></> : null)}
-     {tr(version?.images ? <label className="onboard-picture onboard-load-vision"><OnboardingCheckbox checked={vision} onChange={setVision}/><Icon name="image" size={20}/><span><strong>{tr("Read pictures when this model loads")}</strong><small>{tr("Understand photos and screenshots. Vision files are already downloaded.")}</small></span></label> : null)}
+     {tr(version?.images ? <label className="onboard-picture onboard-load-vision"><OnboardingCheckbox checked={vision} onChange={setVision}/><Icon name="image" size={20}/><span><strong>{tr("Read pictures when this model loads")}</strong><small>{tr("Understand photos and screenshots. Vision files are already downloaded.")}</small>{tr(version.sourceFamily === NEMOCHONK_FAMILY && vision ? <small className="native-vision-note">{tr(nemochonkPicturesNote(nemochonkPicturesDevice(setupCard, null, version.nemochonk?.unified)))}</small> : null)}</span></label> : null)}
      {tr(!isHy4Selected ? (native?.capabilities.calibration ? <label className="onboard-calibration"><OnboardingCheckbox checked={calibrate} onChange={setCalibrate}/><Icon name="gauge" size={20}/><span><strong>{tr("Find the fastest settings for this PC")}</strong><small>{tr("One-time measurement \u00B7 about 5\u201310 minutes. Your computer will be busy.")}</small></span></label> : <p className="onboard-calibration-note">{tr("We\u2019ll apply your preference and run a short speed check.")}</p>) : null)}
      {tr(tuneJob && ['error', 'cancelled'].includes(tuneJob.state) ? <ErrorNotice message={tuneJob.error ?? (isHy4Selected ? 'Loading stopped. Your model files are safe.' : 'Tuning stopped. Your model files are safe.')} next={tr(isHy4Selected ? 'Try again.' : 'Try again, or turn off the longer measurement above.')}/> : null)}
     </>)}
