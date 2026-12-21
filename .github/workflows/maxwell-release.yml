@@ -3,7 +3,7 @@ name: Maxwell release
 on:
   push:
     branches: [public]
-    tags: ['v0.1*']
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -14,29 +14,41 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  version:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
     steps:
-      - name: Check out
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Resolve version
-        id: version
+        id: resolve
         shell: bash
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             version="${GITHUB_REF_NAME#v}"
           else
-            version="0.1.0-dev-${GITHUB_SHA::7}"
+            version="$(sed -n 's/^## \[\([0-9][0-9.]*\)\].*/\1/p' CHANGELOG.md | head -1)"
+            version="${version:-0.0.0}-dev-${GITHUB_SHA::7}"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Building MaxTrata ${version} for sm_52"
 
+  build-linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Build sm_52 engine in CUDA 12.8 container
         shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           docker run --rm \
@@ -63,34 +75,122 @@ jobs:
               stage="dist/${package}"
               mkdir -p "${stage}/bin" "${stage}/notices"
               cp build/src/inkling2/strata-inkling "${stage}/bin/"
-              cp README.md LICENSE "${stage}/"
+              cp README.md LICENSE CHANGELOG.md RELEASE_NOTES.md "${stage}/"
               cp -R notices/. "${stage}/notices/"
               tar -C dist -czf "dist/${package}.tar.gz" "${package}"
               (cd dist && sha256sum "${package}.tar.gz" > "${package}.tar.gz.sha256")
             '
           sudo chown -R "$(id -u):$(id -g)" build dist
 
-      - name: Upload release artifact
+      - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MaxTrata-${{ steps.version.outputs.version }}-linux-x86_64-sm52
+          name: MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52
           path: |
-            dist/MaxTrata-${{ steps.version.outputs.version }}-linux-x86_64-sm52.tar.gz
-            dist/MaxTrata-${{ steps.version.outputs.version }}-linux-x86_64-sm52.tar.gz.sha256
+            dist/MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52.tar.gz
+            dist/MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52.tar.gz.sha256
           if-no-files-found: error
 
+  build-windows:
+    needs: version
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install CUDA 12.8.1 toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.8.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "visual_studio_integration"]'
+          log-file-suffix: 'windows'
+
+      - name: Set up MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build sm_52 engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S engine -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSTRATA_ENABLE_CUDA=ON `
+            -DSTRATA_INK_MAXWELL=ON `
+            -DCMAKE_CUDA_ARCHITECTURES=52-real `
+            -DSTRATA_INK_CUDA_ARCHS=52-real `
+            -DSTRATA_BUILD_TESTS=OFF `
+            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH\bin\nvcc.exe" `
+            "-DCUDAToolkit_ROOT=$env:CUDA_PATH"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --target strata-inkling --parallel $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\src\inkling2\strata-inkling.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $package = "MaxTrata-$env:VERSION-windows-x86_64-sm52"
+          $stage = "dist\$package"
+          New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\notices" | Out-Null
+          Copy-Item build\src\inkling2\strata-inkling.exe "$stage\bin\"
+          Copy-Item README.md, LICENSE, CHANGELOG.md, RELEASE_NOTES.md "$stage\"
+          Copy-Item notices\* "$stage\notices\" -Recurse
+          foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {
+            $src = Join-Path $env:CUDA_PATH "bin\$dll"
+            if (Test-Path $src) { Copy-Item $src "$stage\bin\" }
+          }
+          Push-Location dist
+          try {
+            Compress-Archive -Path $package -DestinationPath "$package.zip" -Force
+            $hash = (Get-FileHash -Algorithm SHA256 "$package.zip").Hash.ToLower()
+            [System.IO.File]::WriteAllText(
+              (Join-Path (Get-Location) "$package.zip.sha256"),
+              "$hash  $package.zip`n",
+              (New-Object System.Text.UTF8Encoding($false)))
+          } finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52
+          path: |
+            dist/MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52.zip
+            dist/MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v0.1')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/MaxTrata-${VERSION}-linux-x86_64-sm52.tar.gz" \
-            "dist/MaxTrata-${VERSION}-linux-x86_64-sm52.tar.gz.sha256" \
+          test -f RELEASE_NOTES.md
+          ls -lh dist
+          gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "MaxTrata ${VERSION}" \
             --verify-tag \
-            --generate-notes
+            --notes-file RELEASE_NOTES.md

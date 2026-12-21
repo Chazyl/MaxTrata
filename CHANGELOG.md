@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to MaxTrata are recorded here. Release notes for the
+latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
+## [0.2.0] - 2026-12-22
+
+### Added
+
+- **Cross-slot shared-prefix pool:** opt-in host-RAM pool
+  (`--prefix-cache-mib N` / `STRATA_INK_PREFIX_CACHE_MIB`) that saves pinned
+  text-prefix blocks from one slot and restores the longest matching block in
+  another slot, with LRU eviction.
+- **Async checkpoint save/restore:** CUDA prompt-end checkpoints are copied on
+  a copy stream instead of the compute stream; steady-state save pause measured
+  26.4 ms -> 0.2 ms on the Z440 rig. `STRATA_INK_ASYNC_CKPT_SAVE=0` restores the
+  old synchronous behavior.
+- **Single-pass prompt checkpoint capture:** opt-in
+  `STRATA_INK_ASYNC_PROMPT_CKPT=1` removes the extra `prompt_len-1` prefill
+  split and its one-token forward step.
+- **Windows x86-64 release target:** the Maxwell release workflow now builds
+  `MaxTrata-<version>-windows-x86_64-sm52.zip` beside the Linux archive, using
+  CUDA 12.8.1 and `sm_52`.
+
+### Changed
+
+- **Long-context DSpark drafting:** default `STRATA_INK_DSPARK_MAXDRAFT` is
+  now 1 below 2,048 context and 2 from 2,048 context. The two-row DSpark window
+  and faster int8 screen conversion improve long-context drafting (p7848
+  32.45 -> 34.77 tok/s, +7% paired; p2630 neutral to +1.5%).
+- **Cross-lane hotswap balancing:** the opt-in ep3 hotswap path can move hot
+  experts between any two lanes (`main->peer`, `peer->main`, `peer<->peer`);
+  measured prefill 2630 189 -> 203 ppts, 7848 185 -> 203, 16380 177 -> 193.
+- **Prefill attention tuning:** tile order, score registers and loop unrolling
+  reduce attention overhead on sm_52.
+- **Upstream base:** synced with Strata v0.2.36 / engine 0.1.87; Maxwell fork
+  changes remain opt-in or scoped to the sm_52 path.
+
+### Fixed
+
+- Shared-prefix reuse and pooling now preserve the slot's own shared checkpoint.
+- Real shared-prefix RSS probe and single-pass prefill checkpoint reuse tests
+  were hardened; mock prefix suite covers 60 tests.
+- Windows x86-64 is accepted by the `STRATA_INK_MAXWELL` CMake platform check.
+
+### Release engineering
+
+- Releases are published on `v*` tags with explicit changelog/release notes,
+  Linux and Windows artifacts, and SHA-256 checksums.
+
+## [0.1.0] - 2026-12-20
+
+- Initial public MaxTrata release.
+- Maxwell `sm_52` Inkling build with FP32 fallbacks and tuned decode/prefill
+  kernels; 1-4 GPU adaptive expert-parallel/layer-split planner.
+- DSpark speculative drafting, prompt lookup, screened head paths, FP8 K/V
+  opt-in, hotswap opt-in and agent deployment guide.
+- Linux x86-64 CUDA 12.8 release archive and release workflow.

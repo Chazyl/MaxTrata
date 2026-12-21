@@ -1453,7 +1453,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
     constexpr int BK = 32;
     constexpr int ROWS = 16;
     const int kh = blockIdx.y;
-    const int tile = blockIdx.x;
+    const int tile = gridDim.x - 1 - blockIdx.x;
     const int m_first = tile * ROWS;
     if (kh >= kInkKVHeads || m_first >= M) return;
 
@@ -1477,8 +1477,8 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
 
     __shared__ __align__(16) uint2 sm_k[BK][2][8][2];
     __shared__ __align__(16) uint2 sm_v[BK][2][8][2];
-    __shared__ __align__(16) float4 sm_s[4][BK][4];
-    __shared__ __align__(16) float4 sm_b[4][BK][4];
+    __shared__ __align__(16) float4 sm_s[4][4][BK];
+    __shared__ __align__(16) float4 sm_b[4][4][BK];
 
     const int units[4] = {sub, sub + 8, sub + 16, sub + 24};
     float4 qv[3][4];
@@ -1587,13 +1587,15 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
                             b2 = rtr[2 * (kInkRelExtent + 1) + dist];
                         }
                     }
-                    sm_b[warp][kl][grp] = make_float4(b0, b1, b2, validf);
+                    sm_b[warp][grp][kl] = make_float4(b0, b1, b2, validf);
                 }
             }
         }
         __syncthreads();
         float mtile[3] = {-1e30f, -1e30f, -1e30f};
+        float scq[4][3];
         if (old_tile) {
+#pragma unroll 4
             for (int kl = 0; kl < kc; ++kl) {
                 const uint4 ka = *reinterpret_cast<const uint4*>(&sm_k[kl][0][sub][0]);
                 const uint4 kb = *reinterpret_cast<const uint4*>(&sm_k[kl][1][sub][0]);
@@ -1627,9 +1629,10 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
                     sct[r] = __fmaf_rn(dot[r], scale, rz[r]);
                     mtile[r] = fmaxf(mtile[r], sct[r]);
                 }
-                if (sub == 0) sm_s[warp][kl][grp] = make_float4(sct[0], sct[1], sct[2], 0.0f);
+                if (sub == 0) sm_s[warp][grp][kl] = make_float4(sct[0], sct[1], sct[2], 0.0f);
             }
         } else {
+#pragma unroll 4
             for (int kl = 0; kl < kc; ++kl) {
                 const uint4 ka = *reinterpret_cast<const uint4*>(&sm_k[kl][0][sub][0]);
                 const uint4 kb = *reinterpret_cast<const uint4*>(&sm_k[kl][1][sub][0]);
@@ -1657,7 +1660,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
                     const float p3 = ink_pf_dot4(qv[r][3], kq[3]);
                     dot[r] = ink_pf_warp_sum_qtr(__fadd_rn(__fadd_rn(p0, p1), __fadd_rn(p2, p3)));
                 }
-                const float4 b4 = sm_b[warp][kl][grp];
+                const float4 b4 = sm_b[warp][grp][kl];
                 const bool valid = b4.w > 0.5f;
                 float sct[3];
                 sct[0] = valid ? __fmaf_rn(dot[0], scale, b4.x) : -1e30f;
@@ -1666,10 +1669,13 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
                 mtile[0] = fmaxf(mtile[0], sct[0]);
                 mtile[1] = fmaxf(mtile[1], sct[1]);
                 mtile[2] = fmaxf(mtile[2], sct[2]);
-                if (sub == 0) sm_s[warp][kl][grp] = make_float4(sct[0], sct[1], sct[2], 0.0f);
+                if ((kl & 7) == sub) {
+                    const int tt = kl >> 3;
+                    scq[tt][0] = sct[0]; scq[tt][1] = sct[1]; scq[tt][2] = sct[2];
+                }
             }
         }
-        __syncthreads();
+        if (old_tile) __syncwarp();
 #pragma unroll
         for (int r = 0; r < 3; ++r) {
             const float m_new = fmaxf(mw[r], mtile[r]);
@@ -1684,18 +1690,32 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
             }
             mw[r] = m_new;
         }
+        if (old_tile) {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-            const int kl = sub + 8 * t;
-            if (kl < kc) {
-                const float4 s = sm_s[warp][kl][grp];
-                const float p0 = __expf(s.x - mw[0]);
-                const float p1 = __expf(s.y - mw[1]);
-                const float p2 = __expf(s.z - mw[2]);
-                sm_s[warp][kl][grp] = make_float4(p0, p1, p2, 0.0f);
+            for (int t = 0; t < 4; ++t) {
+                const int kl = sub + 8 * t;
+                if (kl < kc) {
+                    const float4 s = sm_s[warp][grp][kl];
+                    const float p0 = __expf(s.x - mw[0]);
+                    const float p1 = __expf(s.y - mw[1]);
+                    const float p2 = __expf(s.z - mw[2]);
+                    sm_s[warp][grp][kl] = make_float4(p0, p1, p2, 0.0f);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int kl = sub + 8 * t;
+                if (kl < kc) {
+                    const float p0 = __expf(scq[t][0] - mw[0]);
+                    const float p1 = __expf(scq[t][1] - mw[1]);
+                    const float p2 = __expf(scq[t][2] - mw[2]);
+                    sm_s[warp][grp][kl] = make_float4(p0, p1, p2, 0.0f);
+                }
             }
         }
-        __syncthreads();
+        __syncwarp();
+#pragma unroll 4
         for (int kl = 0; kl < kc; ++kl) {
             const uint4 va = *reinterpret_cast<const uint4*>(&sm_v[kl][0][sub][0]);
             const uint4 vb = *reinterpret_cast<const uint4*>(&sm_v[kl][1][sub][0]);
@@ -1714,7 +1734,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
                 vq[2] = make_float4(b0.x, b0.y, b1.x, b1.y);
                 vq[3] = make_float4(b2.x, b2.y, b3.x, b3.y);
             }
-            const float4 pp = sm_s[warp][kl][grp];
+            const float4 pp = sm_s[warp][grp][kl];
             const float pv[3] = {pp.x, pp.y, pp.z};
 #pragma unroll
             for (int r = 0; r < 3; ++r) {

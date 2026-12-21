@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 namespace {
 void require(bool ok) { if (!ok) std::abort(); }
@@ -66,6 +67,23 @@ public:
     bool supports_shared_checkpoint() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
     bool save_shared_checkpoint(int s, int n) override { return save(s, n, shared[s]); }
     bool restore_shared_checkpoint(int s, int n) override { return restore(s, n, shared[s]); }
+    bool supports_shared_prefix_pool() const override { return supports_shared_checkpoint() && !std::getenv("INK_TEST_NO_PREFIX_POOL"); }
+    std::unique_ptr<ink2::InkBackend::ParkedState> park_shared_prefix(int s, int n) override {
+        if (std::getenv("INK_TEST_NO_PREFIX_POOL") || n <= 0 || static_cast<int>(shared[s].prefix.size()) != n || static_cast<int>(global[s].size()) < n) return nullptr;
+        auto p = std::make_unique<MockParked>();
+        p->global.assign(global[s].begin(), global[s].begin() + n);
+        p->ck = shared[s];
+        return p;
+    }
+    bool unpark_shared_prefix(int s, int n, ink2::InkBackend::ParkedState& st) override {
+        auto* p = dynamic_cast<MockParked*>(&st);
+        if (std::getenv("INK_TEST_NO_PREFIX_POOL") || std::getenv("INK_TEST_UNPARK_SHARED_FAILS") || !p || static_cast<int>(p->ck.prefix.size()) != n || static_cast<int>(p->global.size()) != n) return false;
+        global[s] = p->global;
+        shared[s] = p->ck;
+        position[s] = n;
+        recurrent[s] = p->ck.recurrent;
+        return true;
+    }
     // the picture reader of the test: rows = the grid, every value a function of the pixels (so two pictures differ, the same picture gives the same rows);
     // one line per call into INK_TEST_ENCODE_LOG (the test counts them: a picture served from the cache does not come here)
     bool encode_image(const ink2::ImageRec& img, std::vector<float>& out, std::string&) override {
@@ -95,6 +113,7 @@ public:
             return true;
         }
     };
+    bool nan_fired_ = false;
     std::unique_ptr<ink2::InkBackend::ParkedState> parked_from_bytes(const uint8_t* b, size_t n) override {
         if (n < 28) return nullptr;
         uint32_t magic; uint64_t ng, np, rec;
@@ -147,7 +166,12 @@ public:
             ++position[s];
             if (b.want_logits[i]) {
                 std::fill(logits + row * 64, logits + (row + 1) * 64, -10.0f);
-                logits[row * 64 + 1 + recurrent[s] % 62] = 10.0f;
+                if (std::getenv("INK_TEST_NAN_ONCE") && !nan_fired_) {
+                    nan_fired_ = true;
+                    logits[row * 64] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    logits[row * 64 + 1 + recurrent[s] % 62] = 10.0f;
+                }
                 ++row;
             }
         }
@@ -174,6 +198,8 @@ int main() {
     }
     if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_MIB")) cfg.slot_cache_bytes = std::atoll(t) * 1048576LL;   // --slot-cache-mib
     if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_BYTES")) cfg.slot_cache_bytes = std::atoll(t);   // the same in bytes (a budget the toy states fill)
+    if (const char* t = std::getenv("INK_TEST_PREFIX_CACHE_MIB")) cfg.prefix_cache_bytes = std::atoll(t) * 1048576LL;   // --prefix-cache-mib
+    if (const char* t = std::getenv("INK_TEST_PREFIX_CACHE_BYTES")) cfg.prefix_cache_bytes = std::atoll(t);
     cfg.park_min_tokens = 8;            // the test prompts are 24 tokens long
     if (const char* d = std::getenv("INK_TEST_CONV_DIR")) {   // --conversation-cache-dir
         cfg.conv_cache_dir = d;

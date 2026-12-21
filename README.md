@@ -129,13 +129,19 @@ Against stock Strata defaults, MaxTrata is **2.4× / 3.1× / 3.5×** faster.
 
 ## Releases
 
-Pushing a tag matching `v0.1*` (for example `v0.1.0`) runs the **Maxwell
-release** GitHub Actions workflow: it builds `strata-inkling` for Linux x86-64
-and sm_52 in CUDA 12.8, packages
-`MaxTrata-<version>-linux-x86_64-sm52.tar.gz` with a SHA-256 checksum, uploads
-it as a workflow artifact, and creates the GitHub release. The workflow can
-also be run manually from the Actions tab; manual builds are named
-`0.1.0-dev-<short-sha>`.
+Pushing a tag matching `v*` (for example `v0.2.0`) runs the **Maxwell release**
+GitHub Actions workflow and creates a GitHub release from
+[RELEASE_NOTES.md](RELEASE_NOTES.md), with the change history in
+[CHANGELOG.md](CHANGELOG.md). It builds and publishes:
+
+- Linux x86-64, CUDA 12.8, `sm_52`:
+  `MaxTrata-<version>-linux-x86_64-sm52.tar.gz`
+- Windows x86-64, CUDA 12.8, `sm_52`:
+  `MaxTrata-<version>-windows-x86_64-sm52.zip`
+
+Each archive has a matching `.sha256` file. The workflow also uploads both
+packages as Actions artifacts. It can be run manually from the Actions tab;
+manual builds are named `<latest-changelog-version>-dev-<short-sha>`.
 
 > **Agent deployment and tuning:** see
 > [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) for release download, GPU selection and
@@ -143,10 +149,11 @@ also be run manually from the Actions tab; manual builds are named
 
 ## Quick start
 
-Requirements: Linux x86-64, CUDA 12.8/12.9 (CUDA 13 cannot compile Maxwell),
-CMake + Ninja, and enough RAM for host fallback. General build requirements are
-in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md); the Maxwell flags are
-shown below.
+Requirements: Linux or Windows x86-64, CUDA 12.8/12.9 (CUDA 13 cannot compile
+Maxwell), CMake + Ninja, and enough RAM for host fallback. General build
+requirements are in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md); the
+Maxwell flags are shown below for Linux (the Windows build uses the same CMake
+flags with `nvcc.exe` and the Visual Studio x64 developer environment).
 
 ```sh
 git clone https://github.com/Chazyl/MaxTrata.git

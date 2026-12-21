@@ -1,14 +1,16 @@
 # cmake/strata_maxwell.cmake - the opt-in Maxwell (sm_52) Inkling build path.
 #
-# STRATA_INK_MAXWELL is a fork-only switch: when ON it accepts only Linux x86-64
-# with CUDA 12.8/12.9, normalizes both architecture controls to the real-only
-# 52-real value before enable_language(CUDA), and leaves every other build bit
-# identical.  The predicates below are pure so the configure-only matrix test
-# (tests/cmake/ink_maxwell_test.cmake) can exercise them without a compiler.
+# STRATA_INK_MAXWELL is a fork-only switch: when ON it accepts only Linux or
+# Windows x86-64 with CUDA 12.8/12.9, normalizes both architecture controls to
+# the real-only 52-real value before enable_language(CUDA), and leaves every
+# other build bit identical.  The predicates below are pure so the
+# configure-only matrix test (tests/cmake/ink_maxwell_test.cmake) can exercise
+# them without a compiler.
 
-# True only for Linux on x86-64 (CMake's x86_64 / AMD64 spellings).
+# True only for Linux or Windows on x86-64 (CMake's x86_64 / AMD64 spellings).
 function(strata_maxwell_platform_supported out system_name processor)
-  if("${system_name}" STREQUAL "Linux" AND ("${processor}" STREQUAL "x86_64" OR "${processor}" STREQUAL "AMD64"))
+  if(("${system_name}" STREQUAL "Linux" OR "${system_name}" STREQUAL "Windows")
+     AND ("${processor}" STREQUAL "x86_64" OR "${processor}" STREQUAL "AMD64"))
     set(${out} TRUE PARENT_SCOPE)
   else()
     set(${out} FALSE PARENT_SCOPE)
@@ -53,7 +55,7 @@ function(strata_maxwell_validate_and_normalize)
   endif()
   strata_maxwell_platform_supported(_strata_maxwell_platform "${CMAKE_SYSTEM_NAME}" "${CMAKE_SYSTEM_PROCESSOR}")
   if(NOT _strata_maxwell_platform)
-    message(FATAL_ERROR "STRATA_INK_MAXWELL requires Linux x86-64 (got system '${CMAKE_SYSTEM_NAME}', processor '${CMAKE_SYSTEM_PROCESSOR}')")
+    message(FATAL_ERROR "STRATA_INK_MAXWELL requires Linux or Windows x86-64 (got system '${CMAKE_SYSTEM_NAME}', processor '${CMAKE_SYSTEM_PROCESSOR}')")
   endif()
   if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
     strata_maxwell_arch_value_supported(_strata_maxwell_arch_ok "${CMAKE_CUDA_ARCHITECTURES}")

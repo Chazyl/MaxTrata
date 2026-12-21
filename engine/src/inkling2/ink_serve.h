@@ -581,6 +581,8 @@ struct ServeConfig {
     // and read back by the first request that continues it, also after a restart. Files of another model, engine build or K/V layout are ignored and removed; the folder is capped (LRU).
     std::string conv_cache_dir;
     int64_t conv_cache_bytes = 0;
+    // --prefix-cache-mib N (opt-in, 0 = off): host RAM cap for the cross-slot shared-prefix block pool (CUDA without a layer split, and mocks).
+    int64_t prefix_cache_bytes = 0;
     std::string version = "0.1.83";
 };
 
@@ -761,6 +763,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         std::fprintf(stderr, "[ink-serve] --slot-cache-mib %lld: this load cannot park a conversation (layer split over several cards, or a backend without the hooks): off\n",
                      static_cast<long long>(cfg.slot_cache_bytes / 1048576));
     const int64_t slot_cache_eff = slot_cache_usable ? cfg.slot_cache_bytes : 0;
+    const bool prefix_cache_usable = cfg.prefix_cache_bytes > 0 && backend.supports_shared_prefix_pool();
+    if (cfg.prefix_cache_bytes > 0 && !prefix_cache_usable)
+        std::fprintf(stderr, "[ink-serve] --prefix-cache-mib %lld: this load cannot keep a cross-slot shared-prefix pool (layer split, no shared checkpoint, or a backend without the hooks): off\n",
+                     static_cast<long long>(cfg.prefix_cache_bytes / 1048576));
+    const int64_t prefix_cache_eff = prefix_cache_usable ? cfg.prefix_cache_bytes : 0;
     const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
     const auto kv_str = [&]() -> const char* {
         const KvDtype kd = backend.stats().kv_dtype;
@@ -769,12 +776,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d",
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d prefix_cache_mib=%d",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576),
+          static_cast<int>(std::max<int64_t>(0, prefix_cache_eff) / 1048576));
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);
@@ -888,6 +896,51 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens parked in host RAM (%.0f MiB; %zu parked, %.0f of %.0f MiB)\n", rq.slot, n, b / 1048576.0,
                      parked.size(), parked_bytes / 1048576.0, park_budget / 1048576.0);
         return true;
+    };
+
+    // Cross-slot shared-prefix block pool (--prefix-cache-mib): pinned prefixes saved by one slot, restorable into any slot.
+    struct PrefixBlock {
+        std::vector<int32_t> prefix;
+        std::unique_ptr<InkBackend::ParkedState> st;
+        size_t bytes = 0;
+        double used = 0.0;
+    };
+    std::vector<PrefixBlock> prefix_pool;
+    size_t prefix_pool_bytes = 0;
+    const size_t prefix_pool_budget = static_cast<size_t>(std::max<int64_t>(0, prefix_cache_eff));
+    constexpr int kPrefixPoolMinTokens = 8;
+    auto prefix_pool_forget = [&](size_t i) { prefix_pool_bytes -= prefix_pool[i].bytes; prefix_pool.erase(prefix_pool.begin() + static_cast<std::ptrdiff_t>(i)); };
+    auto prefix_pool_put = [&](std::vector<int32_t> prefix, std::unique_ptr<InkBackend::ParkedState> st) -> bool {
+        if (!st || prefix_pool_budget == 0) return false;
+        const size_t b = st->bytes();
+        if (b > prefix_pool_budget) {
+            std::fprintf(stderr, "[ink-serve] shared prefix block of %zu tokens (%.0f MiB) does not fit the %.0f MiB prefix cache: not kept\n",
+                         prefix.size(), b / 1048576.0, prefix_pool_budget / 1048576.0);
+            return false;
+        }
+        while (!prefix_pool.empty() && prefix_pool_bytes + b > prefix_pool_budget) {
+            size_t lru = 0;
+            for (size_t i = 1; i < prefix_pool.size(); ++i) if (prefix_pool[i].used < prefix_pool[lru].used) lru = i;
+            std::fprintf(stderr, "[ink-serve] shared prefix block of %zu tokens dropped (the prefix cache is full)\n", prefix_pool[lru].prefix.size());
+            prefix_pool_forget(lru);
+        }
+        PrefixBlock pb;
+        pb.prefix = std::move(prefix);
+        pb.bytes = b;
+        pb.st = std::move(st);
+        pb.used = now_s();
+        prefix_pool.push_back(std::move(pb));
+        prefix_pool_bytes += b;
+        return true;
+    };
+    auto prefix_pool_purge_prefix = [&](const std::vector<int32_t>& ids) {
+        for (size_t i = prefix_pool.size(); i-- > 0;) {
+            const auto& p = prefix_pool[i].prefix;
+            if (p.size() <= ids.size() && std::equal(p.begin(), p.end(), ids.begin())) {
+                prefix_pool_bytes -= prefix_pool[i].bytes;
+                prefix_pool.erase(prefix_pool.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
     };
 
     auto is_stop_tok = [&](int32_t tok) -> bool {
@@ -1057,16 +1110,53 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 shared_match = pg.pin;
             }
             // #7620 (--slot-cache-mib): a parked conversation this prompt starts with, longer than anything the slot itself offers, comes back; and the slot's
-            // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt)
+            // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt).
+            // --prefix-cache-mib: the same for a shared-prefix block from the cross-slot pool (text only), restored into any slot's shared checkpoint.
             bool parked_done = false;
-            if (park_budget > 0 || disk_on) {
-                const int best_here = std::max({full_match, ckpt_match, shared_match});
+            const int best_here = std::max({full_match, ckpt_match, shared_match});
+            int pool_idx = -1, pool_len = 0;
+            if (prefix_pool_budget > 0 && pg.images.empty()) {
+                for (size_t i = 0; i < prefix_pool.size(); ++i) {
+                    const int n = static_cast<int>(prefix_pool[i].prefix.size());
+                    if (n > pool_len && n > best_here && n < rq.prompt_len &&
+                        std::equal(prefix_pool[i].prefix.begin(), prefix_pool[i].prefix.end(), rq.prompt_ids.begin())) {
+                        pool_idx = static_cast<int>(i);
+                        pool_len = n;
+                    }
+                }
+            }
+            auto take_prefix_block = [&](int idx, int n) {
+                PrefixBlock& pb = prefix_pool[static_cast<size_t>(idx)];
+                park_current(rq);                                  // preserve the slot's own conversation if a park cache exists
+                parked_done = true;
+                if (backend.unpark_shared_prefix(rq.slot, n, *pb.st)) {
+                    reuse = n;
+                    rq.cached_prefix = pb.prefix;
+                    rq.shared_prefix = pb.prefix;
+                    rq.prompt_ckpt_prefix.clear();                 // global K/V after the block boundary is overwritten by this branch
+                    rq.ckpt_pics.clear();
+                    pb.used = now_s();
+                    std::fprintf(stderr, "[ink-serve] slot %d: shared prefix block of %d tokens restored (%zu blocks, %.0f of %.0f MiB)\n", rq.slot, n,
+                                 prefix_pool.size(), prefix_pool_bytes / 1048576.0, prefix_pool_budget / 1048576.0);
+                } else {
+                    backend.reset_slot(rq.slot);                   // the K/V may be half written: read from the start
+                    rq.cached_prefix.clear();
+                    rq.prompt_ckpt_prefix.clear();
+                    rq.shared_prefix.clear();
+                    rq.ckpt_pics.clear();
+                    std::fprintf(stderr, "[ink-serve] slot %d: shared prefix block of %d tokens could not be restored\n", rq.slot, n);
+                    prefix_pool_forget(static_cast<size_t>(idx));
+                }
+            };
+            if (park_budget > 0 || disk_on || pool_len > 0) {
                 int pi = -1, pl = 0;
-                for (size_t i = 0; i < parked.size(); ++i) {
-                    const int n = static_cast<int>(parked[i].prefix.size());
-                    if (n > pl && n > best_here && n < rq.prompt_len &&
-                        std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
-                        pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
+                if (park_budget > 0 || disk_on) {
+                    for (size_t i = 0; i < parked.size(); ++i) {
+                        const int n = static_cast<int>(parked[i].prefix.size());
+                        if (n > pl && n > best_here && n > pool_len && n < rq.prompt_len &&
+                            std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
+                            pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
+                    }
                 }
                 // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart)
                 ParkedConv from_file;
@@ -1076,7 +1166,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     std::string fnote;
                     int fn = 0;
                     const double t0 = now_s();
-                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
+                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max({best_here, pl, pool_len}))) {
                         auto st = backend.parked_from_bytes(payload.data(), payload.size());
                         if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
                             from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
@@ -1093,7 +1183,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
                     }
                 }
-                if (pi >= 0 || have_file) {
+                if (pool_len > 0 && pool_len > pl) {
+                    take_prefix_block(pool_idx, pool_len);
+                } else if (pi >= 0 || have_file) {
                     ParkedConv taken;
                     if (have_file) {
                         taken = std::move(from_file);
@@ -1171,6 +1263,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
+        backend.hint_prompt_checkpoint(rq.slot, (rq.ckpt_pending && backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1) ? rq.ckpt_at : -1);
         rq.hist = rq.prompt_ids;
         rq.next_tok = -1;
         rq.gov_plain_left = 0; rq.gov_win_steps = 0; rq.gov_win_emit = 0; rq.gov_gain = -1.0; rq.gov_fail = 0;
@@ -1521,6 +1614,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             rq.cached_prefix.clear();
                             rq.prompt_ckpt_prefix.clear();
                             rq.shared_prefix.clear();
+                            prefix_pool_purge_prefix(rq.prompt_ids);
                             backend.reset_slot(rq.slot);
                             finish_req(rq, "nonfinite");
                             done = true;
@@ -1535,6 +1629,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                             rq.cached_prefix.clear();
                             rq.prompt_ckpt_prefix.clear();
                             rq.shared_prefix.clear();
+                            prefix_pool_purge_prefix(rq.prompt_ids);
                             backend.reset_slot(rq.slot);
                             finish_req(rq, "nonfinite");
                             done = true;
@@ -1835,6 +1930,20 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.shared_prefix.clear();
                     if (backend.save_shared_checkpoint(rq.slot, rq.pin)) {
                         rq.shared_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
+                        if (prefix_pool_budget > 0 && rq.pin >= kPrefixPoolMinTokens && rq.prompt_pics.empty()) {
+                            bool have = false;
+                            for (auto& pb : prefix_pool) {
+                                if (static_cast<int>(pb.prefix.size()) == rq.pin &&
+                                    std::equal(pb.prefix.begin(), pb.prefix.end(), rq.prompt_ids.begin())) { pb.used = now_s(); have = true; break; }
+                            }
+                            if (!have) {
+                                auto st = backend.park_shared_prefix(rq.slot, rq.pin);
+                                if (st) {
+                                    std::vector<int32_t> prefix(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
+                                    (void)prefix_pool_put(std::move(prefix), std::move(st));
+                                }
+                            }
+                        }
                     }
                 }
                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
@@ -1877,6 +1986,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.cached_prefix.clear();
                 rq.prompt_ckpt_prefix.clear();
                 rq.shared_prefix.clear();
+                prefix_pool_purge_prefix(rq.prompt_ids);
                 backend.reset_slot(rq.slot);
                 finish_req(rq, "nonfinite");
                 continue;

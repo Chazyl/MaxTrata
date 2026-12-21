@@ -1096,6 +1096,7 @@ int main(int argc, char** argv) {
     bool verify_hash = false;
     bool vision_reader_given = false;
     bool slot_cache_given = false;
+    bool prefix_cache_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
@@ -1182,6 +1183,10 @@ int main(int argc, char** argv) {
             // #7620 (opt-in): host RAM for conversations parked when another request is about to overwrite their slot (with --serve; 0 = off, the default)
             cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(next().c_str())) * 1048576LL;
             slot_cache_given = true;
+        } else if (a == "--prefix-cache-mib") {
+            // opt-in: host RAM for the cross-slot shared-prefix block pool (with --serve; 0 = off, the default)
+            cfg.prefix_cache_bytes = std::max<long long>(0, std::atoll(next().c_str())) * 1048576LL;
+            prefix_cache_given = true;
         } else if (a == "--conversation-cache-dir") {
             // 0.2.25 item 1 (opt-in, with --serve): conversations are also written to files in this folder and read back after a restart (CUDA; default cap 8 GB)
             cfg.conv_cache_dir = next();
@@ -1306,7 +1311,7 @@ int main(int argc, char** argv) {
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
-                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--cpu-prefill auto|on|off] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
+                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--cpu-prefill auto|on|off] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off] [--slot-cache-mib N] [--prefix-cache-mib N]\n",
                    INKLING_VERSION);
             return 0;
         } else {
@@ -1380,6 +1385,10 @@ int main(int argc, char** argv) {
     // #7620: --slot-cache-mib wins over STRATA_INK_SLOT_CACHE_MIB (host RAM, MiB, for conversations parked instead of overwritten; 0 / unset = off)
     if (!slot_cache_given) {
         if (const char* e = std::getenv("STRATA_INK_SLOT_CACHE_MIB"); e && *e) cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
+    }
+    // --prefix-cache-mib wins over STRATA_INK_PREFIX_CACHE_MIB (cross-slot shared-prefix block pool; 0 / unset = off)
+    if (!prefix_cache_given) {
+        if (const char* e = std::getenv("STRATA_INK_PREFIX_CACHE_MIB"); e && *e) cfg.prefix_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
     }
 
     if (mode_serve) {

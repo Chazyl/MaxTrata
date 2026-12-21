@@ -21,17 +21,23 @@ function(expect_false label actual)
   endif()
 endfunction()
 
-# platform: Linux x86-64 only
+# platform: Linux or Windows x86-64 only
 strata_maxwell_platform_supported(_v Linux x86_64)
 expect_true("platform Linux/x86_64" "${_v}")
 strata_maxwell_platform_supported(_v Linux AMD64)
 expect_true("platform Linux/AMD64" "${_v}")
+strata_maxwell_platform_supported(_v Windows AMD64)
+expect_true("platform Windows/AMD64" "${_v}")
+strata_maxwell_platform_supported(_v Windows x86_64)
+expect_true("platform Windows/x86_64" "${_v}")
 strata_maxwell_platform_supported(_v Darwin x86_64)
 expect_false("platform Darwin/x86_64" "${_v}")
 strata_maxwell_platform_supported(_v Linux aarch64)
 expect_false("platform Linux/aarch64" "${_v}")
 strata_maxwell_platform_supported(_v Linux arm64)
 expect_false("platform Linux/arm64" "${_v}")
+strata_maxwell_platform_supported(_v Windows arm64)
+expect_false("platform Windows/arm64" "${_v}")
 
 # architectures: exactly 52 or 52-real
 strata_maxwell_arch_value_supported(_v 52)

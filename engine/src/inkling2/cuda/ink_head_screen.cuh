@@ -55,10 +55,8 @@ __global__ void __launch_bounds__(256) k_ink_hs_pass1_mx(
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const int32_t pk = *reinterpret_cast<const int32_t*>(qr[r] + col);
-            w[r][0] = (float)(int8_t)(pk & 0xFF);
-            w[r][1] = (float)(int8_t)((pk >> 8) & 0xFF);
-            w[r][2] = (float)(int8_t)((pk >> 16) & 0xFF);
-            w[r][3] = (float)(int8_t)(pk >> 24);
+            const float4 wv = ink_s8x4((uint32_t)pk);
+            w[r][0] = wv.x; w[r][1] = wv.y; w[r][2] = wv.z; w[r][3] = wv.w;
         }
         const float4 hv = *reinterpret_cast<const float4*>(h + col);
 #pragma unroll

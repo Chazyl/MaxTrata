@@ -172,6 +172,24 @@ public:
         return false;
     }
 
+    // Cross-slot shared-prefix block pool (opt-in): park a slot's shared checkpoint at `seq_len` together with the global K/V of positions
+    // [0, seq_len) into a ParkedState, and restore it into any slot's shared checkpoint later. The slot's own prompt checkpoint is not touched.
+    virtual bool supports_shared_prefix_pool() const { return false; }
+    virtual std::unique_ptr<ParkedState> park_shared_prefix(int slot, int seq_len) {
+        (void)slot; (void)seq_len;
+        return nullptr;
+    }
+    virtual bool unpark_shared_prefix(int slot, int seq_len, ParkedState& st) {
+        (void)slot; (void)seq_len; (void)st;
+        return false;
+    }
+
+    // Optional prompt-checkpoint hint for backends that can capture the pre-last state during a single-pass prefill (prefers_async_prompt_ckpt).
+    // `seq_len` is the checkpoint length (prompt_len - 1); -1 clears the hint. Default: ignored.
+    virtual void hint_prompt_checkpoint(int slot, int seq_len) {
+        (void)slot; (void)seq_len;
+    }
+
     // Returns true when the on-device DSpark drafter is initialized and ready to serve drafts (#6633).
     virtual bool dspark_ready() const { return false; }
 

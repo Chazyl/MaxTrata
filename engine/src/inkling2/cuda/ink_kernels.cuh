@@ -1069,6 +1069,27 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_save_hist(
     history[2 * C + c] = x[(size_t)(M - 1) * C + c];
 }
 
+// Same, plus the history before the last token (x[M-4], x[M-3], x[M-2]) for a prompt-end checkpoint captured during a
+// single-pass prefill. M > 16 guarantees M - 4 >= 0.
+__global__ void __launch_bounds__(256) k_ink_sconv4_save_hist_cap(
+    const float* __restrict__ x,
+    float* __restrict__ history,
+    float* __restrict__ prelast,
+    int M, int C) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= C) return;
+    const float a = x[(size_t)(M - 4) * C + c];
+    const float b = x[(size_t)(M - 3) * C + c];
+    const float d = x[(size_t)(M - 2) * C + c];
+    const float e = x[(size_t)(M - 1) * C + c];
+    prelast[0 * C + c] = a;
+    prelast[1 * C + c] = b;
+    prelast[2 * C + c] = d;
+    history[0 * C + c] = b;
+    history[1 * C + c] = d;
+    history[2 * C + c] = e;
+}
+
 // #6671: one compiled copy of the ShortConv tap + residual arithmetic, called by the one-token kernel (k_ink_sconv4_seq) and by the tree kernel
 // (k_ink_sconv4_tree), so that the FMA contraction cannot differ between a verify-window row and the same row decoded alone.
 // (explicit round-to-nearest intrinsics: nvcc inlines __noinline__ copies here, and then contracted the tree kernel and the one-token kernel differently.)
@@ -1099,7 +1120,8 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_seq(
     int C,
     int n_heads,
     bool update_hist,
-    bool add_to_out = false) {
+    bool add_to_out,
+    float* __restrict__ prelast) {
     INK_PDL_WAIT();   // PERF-STEP: first statement on every path (programmatic dependent launch)
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= C) return;
@@ -1112,6 +1134,11 @@ __global__ void __launch_bounds__(256) k_ink_sconv4_seq(
     float h2 = history[2 * C + c];  // t-1
 
     for (int m = 0; m < M; ++m) {
+        if (prelast && m == M - 1) {
+            prelast[0 * C + c] = h0;
+            prelast[1 * C + c] = h1;
+            prelast[2 * C + c] = h2;
+        }
         const float cur = x[(size_t)m * C + c];
         float4 dt = make_float4(0.f, 0.f, 0.f, 0.f);
         if (dyn_taps) dt = reinterpret_cast<const float4*>(dyn_taps + ((size_t)m * n_heads + hd) * 4)[0];
@@ -2506,10 +2533,8 @@ __global__ void __launch_bounds__(256) k_ink_screen_pass1_multiM_mx(
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const int32_t pk = *reinterpret_cast<const int32_t*>(qr[r] + col);
-            w[r][0] = (float)(int8_t)(pk & 0xFF);
-            w[r][1] = (float)(int8_t)((pk >> 8) & 0xFF);
-            w[r][2] = (float)(int8_t)((pk >> 16) & 0xFF);
-            w[r][3] = (float)(int8_t)(pk >> 24);
+            const float4 wv = ink_s8x4((uint32_t)pk);
+            w[r][0] = wv.x; w[r][1] = wv.y; w[r][2] = wv.z; w[r][3] = wv.w;
         }
 #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {

@@ -4177,6 +4177,9 @@ struct InkCudaRunner {
     int     bspec_k_slot = 0;
     InkElasticKvSsd elastic_kv;
     int cur_max_pos = 0;
+    // Single-pass prompt checkpoint capture (pre-last ShortConv state, host layout [kInkVisits][3 * kInkSconvCh]).
+    float* ckpt_sconv_capture = nullptr;
+    int ckpt_capture_m = 0;
 
 #if !defined(STRATA_INK_MAXWELL)
     // Opt-in RTX 5060 Ti (STRATA_INK_RTX5060TI=1) Layer-Major / All-VRAM Macro Prefill + FP8 Engine + C64 Mapped SWA + Mode-3 Batched Speculative Verify state
@@ -5479,10 +5482,10 @@ struct InkCudaRunner {
     }
 
     // Runtime hot-expert swap for ep3 all-VRAM (opt-in STRATA_INK_HOTSWAP=1): after enough router samples,
-    // exchange hot peer-resident experts with cold main-resident experts of the same body size/format,
-    // in place, then publish the updated descriptor tables. Keeps every GPU's slot count and VRAM unchanged.
+    // exchange a hot expert with a cold expert of the same body size/format across any two lanes (main and
+    // both peers), in place, then publish the updated descriptor tables. Keeps every GPU's slot count/VRAM unchanged.
     struct HotSwapPlan {
-        int il, p, h, b;
+        int il, src, dst, h, b;
         uint64_t h_off, b_off;
         uint32_t bytes;
     };
@@ -5523,17 +5526,20 @@ struct InkCudaRunner {
         auto& exp0 = m.hotswap_exp0;
         auto& exp1 = m.hotswap_exp1;
         auto& exp2 = m.hotswap_exp2;
-        auto table_of = [&](int p) -> std::vector<InkExpertDev>& { return p == 0 ? exp1 : exp2; };
+        auto table_of = [&](int lane) -> std::vector<InkExpertDev>& {
+            return lane == 0 ? exp0 : (lane == 1 ? exp1 : exp2);
+        };
         auto bytes_of = [&](int il, int e) -> uint32_t { return m.hotswap_body_bytes[(size_t)il * E + e]; };
         auto same_class = [&](int il, int a, int b) -> bool {
             const int ka = il * E + a, kb = il * E + b;
             return bytes_of(il, a) == bytes_of(il, b) &&
                    exp0[ka].gu_code == exp0[kb].gu_code && exp0[ka].dn_code == exp0[kb].dn_code;
         };
+        auto lane_gpu = [&](int lane) { return lane == 0 ? m.primary_gpu : m.peer_gpu[lane - 1]; };
 
         long long total_all = 0, before_cnt[3] = {0, 0, 0}, after_cnt[3] = {0, 0, 0};
         std::vector<HotSwapPlan> plans;
-        plans.reserve((size_t)std::min(hotswap_max_swaps, 256));
+        plans.reserve((size_t)std::min(std::max(hotswap_max_swaps, 256), 4096));
         std::vector<int> gpu(E);
         std::vector<uint8_t> locked(E);
         std::vector<double> f((size_t)E);
@@ -5581,46 +5587,49 @@ struct InkCudaRunner {
             while (made < layer_budget) {
                 const double cur_obj = std::max(std::max(mass[0], mass[1] * wpeer), mass[2] * wpeer);
                 double best_obj = 1e100, best_d = -1.0;
-                int best_h = -1, best_b = -1, best_p = -1;
-                for (int p = 0; p < 2; ++p) {
+                int best_h = -1, best_b = -1, best_src = -1, best_dst = -1;
+                for (int src = 0; src < 3; ++src) {
                     for (int h = 0; h < E; ++h) {
-                        if (locked[(size_t)h] || gpu[h] != p + 1) continue;
+                        if (locked[(size_t)h] || gpu[h] != src) continue;
                         const uint32_t hb = bytes_of(il, h);
-                        for (int b = 0; b < E; ++b) {
-                            if (locked[(size_t)b] || gpu[b] != 0) continue;
-                            if (f[(size_t)h] <= f[(size_t)b] + 1e-15) continue;
-                            if (bytes_of(il, b) != hb || !same_class(il, h, b)) continue;
-                            const double d = f[(size_t)h] - f[(size_t)b];
-                            double nm0 = mass[0] + d;
-                            double nmp = mass[p + 1] - d;
-                            if (nm0 < 0.0 || nmp < 0.0) continue;
-                            const double m1 = (p == 0) ? nmp : mass[1];
-                            const double m2 = (p == 1) ? nmp : mass[2];
-                            const double obj = std::max(std::max(nm0, m1 * wpeer), m2 * wpeer);
-                            if (obj < best_obj - 1e-12 || (std::fabs(obj - best_obj) <= 1e-12 && d > best_d)) {
-                                best_obj = obj; best_d = d; best_h = h; best_b = b; best_p = p;
+                        for (int dst = 0; dst < 3; ++dst) {
+                            if (dst == src) continue;
+                            for (int b = 0; b < E; ++b) {
+                                if (locked[(size_t)b] || gpu[b] != dst) continue;
+                                if (f[(size_t)h] <= f[(size_t)b] + 1e-15) continue;
+                                if (bytes_of(il, b) != hb || !same_class(il, h, b)) continue;
+                                const double d = f[(size_t)h] - f[(size_t)b];
+                                double nm[3] = {mass[0], mass[1], mass[2]};
+                                nm[src] -= d;
+                                nm[dst] += d;
+                                if (nm[src] < 0.0) continue;
+                                const double obj = std::max(std::max(nm[0], nm[1] * wpeer), nm[2] * wpeer);
+                                if (obj < best_obj - 1e-12 || (std::fabs(obj - best_obj) <= 1e-12 && d > best_d)) {
+                                    best_obj = obj; best_d = d; best_h = h; best_b = b; best_src = src; best_dst = dst;
+                                }
                             }
                         }
                     }
                 }
                 if (best_h < 0 || !(best_obj < cur_obj - 1e-12)) break;
-                mass[0] += best_d;
-                mass[best_p + 1] -= best_d;
-                gpu[best_h] = 0;
-                gpu[best_b] = best_p + 1;
+                mass[best_src] -= best_d;
+                mass[best_dst] += best_d;
+                gpu[best_h] = best_dst;
+                gpu[best_b] = best_src;
                 locked[(size_t)best_h] = locked[(size_t)best_b] = 1;
                 const size_t keyh = (size_t)il * E + best_h;
                 const size_t keyb = (size_t)il * E + best_b;
-                auto& ptab = table_of(best_p);
-                const InkExpertDev hdesc = ptab[keyh];
-                const InkExpertDev bdesc = exp0[keyb];
+                auto& stabc = table_of(best_src);
+                auto& dtabc = table_of(best_dst);
+                const InkExpertDev hdesc = stabc[keyh];
+                const InkExpertDev bdesc = dtabc[keyb];
                 if (hdesc.tier != 0 || bdesc.tier != 0) { bad = true; break; }
-                plans.push_back({il, best_p, best_h, best_b, hdesc.body_off, bdesc.body_off, bytes_of(il, best_h)});
+                plans.push_back({il, best_src, best_dst, best_h, best_b, hdesc.body_off, bdesc.body_off, bytes_of(il, best_h)});
                 const long long dc = (long long)std::max<int32_t>(0, hrow[best_h]) - (long long)std::max<int32_t>(0, hrow[best_b]);
-                lc_after[0] += dc;
-                lc_after[best_p + 1] -= dc;
-                after_cnt[0] += dc;
-                after_cnt[best_p + 1] -= dc;
+                lc_after[best_src] -= dc;
+                lc_after[best_dst] += dc;
+                after_cnt[best_src] -= dc;
+                after_cnt[best_dst] += dc;
                 ++made;
             }
             if (made > 0) ++layers_changed;
@@ -5644,8 +5653,6 @@ struct InkCudaRunner {
             max_bytes = std::max(max_bytes, s.bytes);
             swap_bytes += (size_t)s.bytes;
         }
-        // Batch the independent body exchanges into larger async copy groups on the peer copy streams
-        // and the main stream, so D2H/H2D overlap and the per-swap stream sync latency is paid once per batch.
         const size_t batch_cap = std::min(std::max((size_t)max_bytes, swap_bytes), (size_t)(16ull << 20));
         uint8_t* hbuf = nullptr;
         if (cudaHostAlloc(&hbuf, (size_t)2 * batch_cap, cudaHostAllocPortable) != cudaSuccess) {
@@ -5656,91 +5663,88 @@ struct InkCudaRunner {
         }
         uint8_t* const hbuf_a = hbuf;
         uint8_t* const hbuf_b = hbuf + batch_cap;
-        uint8_t* const main_base = m.d_sec4;
-        const int main_gpu = m.primary_gpu;
-        std::vector<uint8_t> layer_dirty((size_t)n_p, 0);
-        std::vector<std::array<uint8_t, 2>> peer_dirty((size_t)n_p);
-        for (auto& x : peer_dirty) x = {0, 0};
-        auto sync_hotswap_streams = [&](bool use0, bool use1) {
-            INK_CK(cudaSetDevice(main_gpu));
-            INK_CK(cudaStreamSynchronize(st));
-            if (use0 && peer_copy_st[0]) { INK_CK(cudaSetDevice(m.peer_gpu[0])); INK_CK(cudaStreamSynchronize(peer_copy_st[0])); }
-            if (use1 && peer_copy_st[1]) { INK_CK(cudaSetDevice(m.peer_gpu[1])); INK_CK(cudaStreamSynchronize(peer_copy_st[1])); }
-            INK_CK(cudaSetDevice(main_gpu));
+        auto lane_base = [&](int lane) -> uint8_t* {
+            return lane == 0 ? m.d_sec4 : m.d_sec4_peer[lane - 1];
+        };
+        auto lane_stream = [&](int lane) -> cudaStream_t {
+            if (lane == 0) return st;
+            return peer_copy_st[lane - 1] ? peer_copy_st[lane - 1] : st;
+        };
+        std::vector<std::array<uint8_t, 3>> dirty((size_t)n_p);
+        for (auto& x : dirty) x = {0, 0, 0};
+        auto sync_lanes = [&](const bool used[3]) {
+            INK_CK(cudaSetDevice(m.primary_gpu));
+            if (used[0]) INK_CK(cudaStreamSynchronize(st));
+            for (int l = 1; l < 3; ++l) {
+                if (used[l] && peer_copy_st[l - 1]) {
+                    INK_CK(cudaSetDevice(m.peer_gpu[l - 1]));
+                    INK_CK(cudaStreamSynchronize(peer_copy_st[l - 1]));
+                }
+            }
+            INK_CK(cudaSetDevice(m.primary_gpu));
         };
         size_t pi = 0;
         while (pi < plans.size()) {
             const size_t b0 = pi;
             size_t sum_b = 0, cnt = 0;
-            bool use0 = false, use1 = false;
+            bool used[3] = {false, false, false};
             while (pi < plans.size()) {
                 const size_t nb = (size_t)plans[pi].bytes;
                 if (cnt > 0 && sum_b + nb > batch_cap) break;
                 sum_b += nb;
-                if (plans[pi].p == 0) use0 = true; else use1 = true;
+                used[plans[pi].src] = true;
+                used[plans[pi].dst] = true;
                 ++pi; ++cnt;
             }
             size_t off = 0;
             for (size_t k = 0; k < cnt; ++k) {
                 const auto& s = plans[b0 + k];
-                const int peer_gpu = m.peer_gpu[s.p];
-                uint8_t* const peer_base = m.d_sec4_peer[s.p];
-                cudaStream_t pst = (s.p == 0) ? peer_copy_st[0] : peer_copy_st[1];
-                if (!pst) pst = st;
-                INK_CK(cudaSetDevice(peer_gpu));
-                INK_CK(cudaMemcpyAsync(hbuf_a + off, peer_base + s.h_off, s.bytes, cudaMemcpyDeviceToHost, pst));
-                INK_CK(cudaSetDevice(main_gpu));
-                INK_CK(cudaMemcpyAsync(hbuf_b + off, main_base + s.b_off, s.bytes, cudaMemcpyDeviceToHost, st));
+                INK_CK(cudaSetDevice(lane_gpu(s.src)));
+                INK_CK(cudaMemcpyAsync(hbuf_a + off, lane_base(s.src) + s.h_off, s.bytes, cudaMemcpyDeviceToHost, lane_stream(s.src)));
+                INK_CK(cudaSetDevice(lane_gpu(s.dst)));
+                INK_CK(cudaMemcpyAsync(hbuf_b + off, lane_base(s.dst) + s.b_off, s.bytes, cudaMemcpyDeviceToHost, lane_stream(s.dst)));
                 off += s.bytes;
             }
-            sync_hotswap_streams(use0, use1);
+            sync_lanes(used);
             off = 0;
             for (size_t k = 0; k < cnt; ++k) {
                 const auto& s = plans[b0 + k];
-                const int peer_gpu = m.peer_gpu[s.p];
-                uint8_t* const peer_base = m.d_sec4_peer[s.p];
-                cudaStream_t pst = (s.p == 0) ? peer_copy_st[0] : peer_copy_st[1];
-                if (!pst) pst = st;
-                INK_CK(cudaSetDevice(main_gpu));
-                INK_CK(cudaMemcpyAsync(main_base + s.b_off, hbuf_a + off, s.bytes, cudaMemcpyHostToDevice, st));
-                INK_CK(cudaSetDevice(peer_gpu));
-                INK_CK(cudaMemcpyAsync(peer_base + s.h_off, hbuf_b + off, s.bytes, cudaMemcpyHostToDevice, pst));
+                INK_CK(cudaSetDevice(lane_gpu(s.dst)));
+                INK_CK(cudaMemcpyAsync(lane_base(s.dst) + s.b_off, hbuf_a + off, s.bytes, cudaMemcpyHostToDevice, lane_stream(s.dst)));
+                INK_CK(cudaSetDevice(lane_gpu(s.src)));
+                INK_CK(cudaMemcpyAsync(lane_base(s.src) + s.h_off, hbuf_b + off, s.bytes, cudaMemcpyHostToDevice, lane_stream(s.src)));
                 off += s.bytes;
             }
-            sync_hotswap_streams(use0, use1);
+            sync_lanes(used);
             for (size_t k = 0; k < cnt; ++k) {
                 const auto& s = plans[b0 + k];
                 const size_t keyh = (size_t)s.il * E + s.h;
                 const size_t keyb = (size_t)s.il * E + s.b;
-                auto& ptab = table_of(s.p);
-                const InkExpertDev hdesc = ptab[keyh];
-                const InkExpertDev bdesc = exp0[keyb];
-                exp0[keyh] = hdesc;
-                exp0[keyh].tier = 0;
-                exp0[keyh].body_off = s.b_off;
-                ptab[keyh].tier = 3;
-                exp0[keyb].tier = 3;
-                ptab[keyb] = bdesc;
-                ptab[keyb].tier = 0;
-                ptab[keyb].body_off = s.h_off;
-                layer_dirty[(size_t)s.il] = 1;
-                peer_dirty[(size_t)s.il][(size_t)s.p] = 1;
+                auto& tsrc = table_of(s.src);
+                auto& tdst = table_of(s.dst);
+                const InkExpertDev hdesc = tsrc[keyh];
+                const InkExpertDev bdesc = tdst[keyb];
+                tsrc[keyh].tier = 3;
+                tdst[keyh] = hdesc;
+                tdst[keyh].tier = 0;
+                tdst[keyh].body_off = s.b_off;
+                tsrc[keyb] = bdesc;
+                tsrc[keyb].tier = 0;
+                tsrc[keyb].body_off = s.h_off;
+                tdst[keyb].tier = 3;
+                dirty[(size_t)s.il][(size_t)s.src] = 1;
+                dirty[(size_t)s.il][(size_t)s.dst] = 1;
             }
-            INK_CK(cudaSetDevice(main_gpu));
+            INK_CK(cudaSetDevice(m.primary_gpu));
         }
         INK_CK(cudaFreeHost(hbuf));
         for (int il = 0; il < n_p; ++il) {
-            if (!layer_dirty[(size_t)il]) continue;
-            const size_t off = (size_t)il * E;
-            INK_CK(cudaSetDevice(m.primary_gpu));
-            INK_CK(cudaMemcpy(m.d_experts[il], exp0.data() + off, (size_t)E * sizeof(InkExpertDev), cudaMemcpyHostToDevice));
-            if (peer_dirty[(size_t)il][0]) {
-                INK_CK(cudaSetDevice(m.peer_gpu[0]));
-                INK_CK(cudaMemcpy(m.d_experts_peer[0][il], exp1.data() + off, (size_t)E * sizeof(InkExpertDev), cudaMemcpyHostToDevice));
-            }
-            if (peer_dirty[(size_t)il][1]) {
-                INK_CK(cudaSetDevice(m.peer_gpu[1]));
-                INK_CK(cudaMemcpy(m.d_experts_peer[1][il], exp2.data() + off, (size_t)E * sizeof(InkExpertDev), cudaMemcpyHostToDevice));
+            for (int l = 0; l < 3; ++l) {
+                if (!dirty[(size_t)il][(size_t)l]) continue;
+                const size_t off = (size_t)il * E;
+                INK_CK(cudaSetDevice(lane_gpu(l)));
+                InkExpertDev* dst = (l == 0) ? m.d_experts[il] : m.d_experts_peer[l - 1][il];
+                INK_CK(cudaMemcpy(dst, table_of(l).data() + off, (size_t)E * sizeof(InkExpertDev), cudaMemcpyHostToDevice));
             }
         }
         INK_CK(cudaSetDevice(m.primary_gpu));
@@ -7805,12 +7809,15 @@ struct InkCudaRunner {
             float* hbase = d_sconv_pool[visit] + (size_t)ch_off * 3 * max_slots;
             if (mode == 0) {
                 float* hslot = hbase + (size_t)slot0 * 3 * C;
+                float* cap = (ckpt_sconv_capture && ckpt_capture_m == M && M >= 2)
+                    ? (ckpt_sconv_capture + (size_t)visit * 3 * kInkSconvCh + (size_t)ch_off * 3) : nullptr;
                 if (M > 16) {
                     dim3 g((C + 255) / 256, (M + 15) / 16);
                     k_ink_sconv4_seq_par<<<g, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, add_to_out);
-                    k_ink_sconv4_save_hist<<<(C + 255) / 256, 256, 0, st>>>(src, hslot, M, C);
+                    if (cap) k_ink_sconv4_save_hist_cap<<<(C + 255) / 256, 256, 0, st>>>(src, hslot, cap, M, C);
+                    else     k_ink_sconv4_save_hist<<<(C + 255) / 256, 256, 0, st>>>(src, hslot, M, C);
                 } else {
-                    k_ink_sconv4_seq<<<(C + 255) / 256, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, true, add_to_out);
+                    k_ink_sconv4_seq<<<(C + 255) / 256, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, true, add_to_out, cap);
                 }
             } else if (mode == 1) {
                 dim3 g((C + 255) / 256, M);

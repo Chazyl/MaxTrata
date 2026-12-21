@@ -1128,6 +1128,7 @@ public:
         snap_M_.assign(max_slots_, 0);
         prompt_ckpts_.assign(max_slots_, PromptCkpt{});
         shared_ckpts_.assign(max_slots_, PromptCkpt{});
+        setup_ckpt_async();
         slot_hists_.assign(max_slots_, {});
 #if !defined(STRATA_INK_MAXWELL)
         c64_gov_steps_ = 0; c64_gov_emit_sum_ = 0.0; c64_gov_disabled_ = false;
@@ -1152,10 +1153,13 @@ public:
 
     void free_slot(int slot) override {
         if (slot >= 0 && slot < max_slots_) {
+            wait_ckpt_host(false, slot);
+            wait_ckpt_host(true, slot);
             slot_alloc_[slot] = false;
             snap_active_[slot] = false;
             if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot] = PromptCkpt{};
             if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot] = PromptCkpt{};
+            if (slot < (int)ckpt_hint_.size()) { ckpt_hint_[slot] = -1; ckpt_cap_valid_[slot] = 0; }
             if (slot == 0) tree_snap_ready_ = false;
         }
     }
@@ -1166,11 +1170,129 @@ public:
         snap_active_[slot] = false;
         if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].valid = false;
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
+        if (slot < (int)ckpt_hint_.size()) { ckpt_hint_[slot] = -1; ckpt_cap_valid_[slot] = 0; }
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
         if (slot == 0) { dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
 #if !defined(STRATA_INK_MAXWELL)
         if (bspec_) bspec_->reset_slot(slot);
 #endif  // !defined(STRATA_INK_MAXWELL)
+    }
+
+    struct PromptCkpt {
+        bool valid = false;
+        bool has_dspark = false;
+        int seq_len = 0;
+        int swa_start = 0;
+        int swa_len = 0;
+        int async_safe_pos = 0;   // first position that can overwrite a ring slot still being copied out (async save)
+
+        strata::ink::PinnedVec<float> sconv;
+        strata::ink::PinnedVec<uint8_t> swa_k, swa_v, swa_ksc, swa_vsc;
+        strata::ink::PinnedVec<uint8_t> dspark_k, dspark_v;
+        strata::ink::PinnedVec<float> dspark_frnn;
+    };
+    // ---- Async checkpoint save/restore and single-pass prompt checkpoint capture ----
+    int ck_ev_index(bool shared, int slot) const { return (shared ? max_slots_ : 0) + slot; }
+    bool ckpt_async_ready() const { return !model_.ls_active && ckpt_st_ != nullptr && async_ckpt_save_; }
+    void wait_ckpt_host(bool shared, int slot) {
+        if (slot < 0 || slot >= max_slots_) return;
+        const int evi = ck_ev_index(shared, slot);
+        if (evi < 0 || evi >= (int)ckpt_host_busy_.size()) return;
+        if (ckpt_host_busy_[evi]) {
+            if (ckpt_ev_[evi]) { (void)cudaEventSynchronize(ckpt_ev_[evi]); (void)cudaGetLastError(); }
+            ckpt_host_busy_[evi] = 0;
+            ckpt_pending_save_[evi] = 0;
+        }
+    }
+    void wait_all_ckpt_host() {
+        for (int s = 0; s < max_slots_; ++s) { wait_ckpt_host(false, s); wait_ckpt_host(true, s); }
+    }
+    void wait_slot_ckpt_save_stream(int slot) {
+        if (!ckpt_async_ready() || slot < 0 || slot >= max_slots_) return;
+        const int evi = ck_ev_index(false, slot);
+        if (evi < (int)ckpt_pending_save_.size() && ckpt_pending_save_[evi] && ckpt_ev_[evi]) {
+            (void)cudaStreamWaitEvent(runner_->st, ckpt_ev_[evi], 0);
+            ckpt_pending_save_[evi] = 0;
+        }
+    }
+    float* ensure_sconv_stage(int slot) {
+        if (!ckpt_async_ready() || slot < 0 || slot >= max_slots_) return nullptr;
+        if (slot >= (int)d_sconv_stage_.size()) return nullptr;
+        if (!d_sconv_stage_[slot]) {
+            cudaSetDevice(gpu_id_);
+            try { d_sconv_stage_[slot] = strata::ink::dalloc<float>((size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh); }
+            catch (...) { (void)cudaGetLastError(); d_sconv_stage_[slot] = nullptr; }
+        }
+        return d_sconv_stage_[slot];
+    }
+    void teardown_ckpt_async() {
+        cudaSetDevice(gpu_id_);
+        wait_all_ckpt_host();
+        if (ckpt_st_) { (void)cudaStreamSynchronize(ckpt_st_); (void)cudaStreamDestroy(ckpt_st_); ckpt_st_ = nullptr; }
+        for (auto& e : ckpt_ready_ev_) if (e) { (void)cudaEventDestroy(e); e = nullptr; }
+        ckpt_ready_ev_.clear();
+        for (auto& e : ckpt_ev_) if (e) { (void)cudaEventDestroy(e); e = nullptr; }
+        ckpt_ev_.clear(); ckpt_host_busy_.clear(); ckpt_pending_save_.clear();
+        for (auto*& p : d_sconv_stage_) if (p) { (void)cudaFree(p); p = nullptr; }
+        d_sconv_stage_.clear();
+        for (auto*& p : d_ckpt_cap_) if (p) { (void)cudaFree(p); p = nullptr; }
+        d_ckpt_cap_.clear(); ckpt_hint_.clear(); ckpt_cap_valid_.clear(); ckpt_cap_seq_.clear();
+        (void)cudaGetLastError();
+    }
+    void setup_ckpt_async() {
+        teardown_ckpt_async();
+        const char* ase = std::getenv("STRATA_INK_ASYNC_CKPT_SAVE");
+        async_ckpt_save_ = !(ase && ase[0] == '0');
+#if defined(STRATA_INK_MAXWELL)
+        const char* ape = std::getenv("STRATA_INK_ASYNC_PROMPT_CKPT");
+        async_prompt_ckpt_ = ape && ape[0] == '1';
+#else
+        async_prompt_ckpt_ = false;
+#endif
+        if (model_.ls_active || max_slots_ > 8) { async_ckpt_save_ = false; async_prompt_ckpt_ = false; return; }
+        cudaSetDevice(gpu_id_);
+        bool ok = true;
+        if (cudaStreamCreateWithFlags(&ckpt_st_, cudaStreamNonBlocking) != cudaSuccess) { (void)cudaGetLastError(); ok = false; }
+        if (!ok) {
+            if (ckpt_st_) { (void)cudaStreamDestroy(ckpt_st_); ckpt_st_ = nullptr; }
+            async_ckpt_save_ = false; async_prompt_ckpt_ = false; return;
+        }
+        ckpt_ev_.assign((size_t)2 * max_slots_, nullptr);
+        for (auto& e : ckpt_ev_) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); e = nullptr; ok = false; }
+        }
+        ckpt_ready_ev_.assign((size_t)2 * max_slots_, nullptr);
+        for (auto& e : ckpt_ready_ev_) {
+            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) { (void)cudaGetLastError(); e = nullptr; ok = false; }
+        }
+        ckpt_host_busy_.assign((size_t)2 * max_slots_, 0);
+        ckpt_pending_save_.assign((size_t)2 * max_slots_, 0);
+        d_sconv_stage_.assign(max_slots_, nullptr);
+        d_ckpt_cap_.assign(max_slots_, nullptr);
+        ckpt_hint_.assign(max_slots_, -1);
+        ckpt_cap_valid_.assign(max_slots_, 0);
+        ckpt_cap_seq_.assign(max_slots_, 0);
+        if (!ok) { teardown_ckpt_async(); async_ckpt_save_ = false; async_prompt_ckpt_ = false; return; }
+        if (async_prompt_ckpt_) {
+            const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
+            for (int s = 0; s < max_slots_; ++s) {
+                try { d_ckpt_cap_[s] = strata::ink::dalloc<float>(sc_elems); }
+                catch (...) { (void)cudaGetLastError(); d_ckpt_cap_[s] = nullptr; }
+                if (!d_ckpt_cap_[s]) {
+                    std::fprintf(stderr, "[InkCUDA] async prompt checkpoint capture disabled: no device memory for the capture buffers; using the prompt_len-1 split\n");
+                    async_prompt_ckpt_ = false;
+                    for (auto*& p : d_ckpt_cap_) if (p) { (void)cudaFree(p); p = nullptr; }
+                    break;
+                }
+            }
+        }
+    }
+
+    bool prefers_async_prompt_ckpt() const noexcept override { return async_prompt_ckpt_; }
+    void hint_prompt_checkpoint(int slot, int seq_len) override {
+        if (slot < 0 || slot >= max_slots_) return;
+        if (slot < (int)ckpt_hint_.size()) ckpt_hint_[slot] = async_prompt_ckpt_ ? seq_len : -1;
+        if (slot < (int)ckpt_cap_valid_.size()) ckpt_cap_valid_[slot] = 0;
     }
 
     // #6627: Save/restore slot's ShortConv (3.83 MB) + 40 SWA KV ring windows (<=160 MiB in host RAM) + DSpark SWA KV
@@ -1233,15 +1355,38 @@ public:
         return true;
     }
 
+    static PromptCkpt clone_ckpt(const PromptCkpt& src) {
+        PromptCkpt dst;
+        dst.valid = src.valid; dst.has_dspark = src.has_dspark;
+        dst.seq_len = src.seq_len; dst.swa_start = src.swa_start; dst.swa_len = src.swa_len; dst.async_safe_pos = src.async_safe_pos;
+        auto cp = [](auto& d, const auto& s) {
+            d.resize(s.size());
+            if (!s.empty()) std::memcpy(d.data(), s.data(), s.size() * sizeof(d[0]));
+        };
+        cp(dst.sconv, src.sconv);
+        cp(dst.swa_k, src.swa_k); cp(dst.swa_v, src.swa_v); cp(dst.swa_ksc, src.swa_ksc); cp(dst.swa_vsc, src.swa_vsc);
+        cp(dst.dspark_k, src.dspark_k); cp(dst.dspark_v, src.dspark_v); cp(dst.dspark_frnn, src.dspark_frnn);
+        return dst;
+    }
+
     bool save_checkpoint(int slot, int seq_len, bool shared) {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
         if (seq_len <= 0 || max_slots_ > 8) return false;
         auto& vec = shared ? shared_ckpts_ : prompt_ckpts_;
         if (slot >= (int)vec.size()) return false;
         auto& ck = vec[slot];
+        const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
+        const bool use_cap = !shared && async_prompt_ckpt_ && slot < (int)ckpt_cap_valid_.size() && ckpt_cap_valid_[slot] &&
+                             ckpt_cap_seq_[slot] == seq_len && slot < (int)d_ckpt_cap_.size() && d_ckpt_cap_[slot] != nullptr;
+        bool async_path = ckpt_async_ready() && slot < (int)ckpt_ev_.size();
+        const int evi = ck_ev_index(shared, slot);
+        if (async_path && (evi < 0 || evi >= (int)ckpt_ev_.size() || !ckpt_ev_[evi] || !ckpt_ready_ev_[evi])) async_path = false;
+        wait_ckpt_host(false, slot);
+        wait_ckpt_host(true, slot);
         ck.valid = false;
         ck.has_dspark = false;
         ck.seq_len = seq_len;
+        ck.async_safe_pos = 0;
         const int start_pos = std::max(0, seq_len - strata::ink::kInkSwaWin);
         const int n_pos = seq_len - start_pos;
         // Validate the whole source layout before writing any host checkpoint buffer.
@@ -1262,27 +1407,48 @@ public:
         };
         try {
             auto fail = [&]() -> bool {
-                (void)ckpt_sync();
+                if (async_path) {
+                    if (ckpt_st_) (void)cudaStreamSynchronize(ckpt_st_);
+                    if (evi >= 0 && evi < (int)ckpt_host_busy_.size()) { ckpt_host_busy_[evi] = 0; ckpt_pending_save_[evi] = 0; }
+                    (void)cudaGetLastError();
+                } else {
+                    (void)ckpt_sync();
+                }
                 ck.valid = false;
                 ck.has_dspark = false;
                 return false;
             };
             if (model_.ls_active && !ckpt_sync()) return false;   // the stage streams finished the step before the state is read
-            // 1. Copy 48-visit ShortConv state via d_sconv_snap_ -> host RAM (3.83 MB)
-            const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
+            // 1. Copy 48-visit ShortConv state (3.83 MB) to host RAM.
             ck.sconv.resize(sc_elems);
+            const float* sc_src = nullptr;
             if (model_.ls_active) {
                 if (!ls_sconv_io(slot, ck.sconv.data(), true)) return fail();
+            } else if (use_cap) {
+                sc_src = d_ckpt_cap_[slot];   // the pre-last state captured during the single-pass prefill
             } else {
+                float* stage = async_path ? ensure_sconv_stage(slot) : nullptr;
+                if (async_path && !stage) async_path = false;
+                float* dst_stage = (async_path && stage) ? stage : d_sconv_snap_;
                 strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
-                    runner_->d_sconv_pool_arr, d_sconv_snap_, slot, runner_->max_slots, true);
+                    runner_->d_sconv_pool_arr, dst_stage, slot, runner_->max_slots, true);
                 if (cudaGetLastError() != cudaSuccess) return fail();
-                if (!async_copy(ck.sconv.data(), d_sconv_snap_, sc_elems * sizeof(float), cudaMemcpyDeviceToHost, runner_->st)) return fail();
+                sc_src = dst_stage;
             }
-            // 2. Copy active SWA KV ring window [start_pos .. seq_len-1] for all 40 SWA visits
+            cudaStream_t cpst = runner_->st;
+            if (async_path) {
+                if (cudaEventRecord(ckpt_ready_ev_[evi], runner_->st) != cudaSuccess) return fail();
+                cpst = ckpt_st_;
+                if (cudaStreamWaitEvent(cpst, ckpt_ready_ev_[evi], 0) != cudaSuccess) return fail();
+            }
+            if (!model_.ls_active) {
+                if (!async_copy(ck.sconv.data(), sc_src, sc_elems * sizeof(float), cudaMemcpyDeviceToHost, cpst)) return fail();
+            }
+            // 2. Copy active SWA KV ring window [start_pos .. seq_len-1] for all SWA visits.
             ck.swa_start = start_pos;
             ck.swa_len = n_pos;
             ck.swa_k.clear(); ck.swa_v.clear(); ck.swa_ksc.clear(); ck.swa_vsc.clear();
+            int slack = 0x3fffffff;
             {   // one allocation per array (the copies below are asynchronous into page-locked memory: the vectors must not move while they run)
                 size_t nk = 0, nv = 0, nks = 0, nvs = 0;
                 for (int v = 0; v < strata::ink::kInkVisits; ++v) {
@@ -1304,8 +1470,9 @@ public:
             for (int v = 0; v < strata::ink::kInkVisits; ++v) {
                 const auto& kv = runner_->kv_desc[v];
                 if (!kv.is_swa) continue;
-                cudaStream_t vs = nullptr;
-                if (!visit_stream(v, vs)) return fail();
+                cudaStream_t vs = cpst;
+                if (model_.ls_active && !visit_stream(v, vs)) return fail();
+                slack = std::min(slack, kv.cap_pos - n_pos);
                 const int cap = kv.cap_pos;
                 const int p0 = start_pos % cap;
                 const int seg1 = std::min(n_pos, cap - p0);
@@ -1349,8 +1516,11 @@ public:
                 size_t nd = 0;
                 for (int il = 0; il < 3; ++il) {
                     if (model_.man.c.dspark_is_swa[il] == 0) continue;
-                    nd += (size_t)(seq_len - std::max(0, seq_len - model_.man.c.dspark_swa_win)) * strata::ink::kInkKVDim * sizeof(__half);
+                    const int np = seq_len - std::max(0, seq_len - model_.man.c.dspark_swa_win);
+                    nd += (size_t)np * strata::ink::kInkKVDim * sizeof(__half);
+                    slack = std::min(slack, dspark_->ctx_cap[il] - np);
                 }
+                slack = std::min(slack, dspark_->frnn_cap - 1);
                 ck.dspark_k.reserve(nd); ck.dspark_v.reserve(nd);
                 for (int il = 0; il < 3; ++il) {
                     if (model_.man.c.dspark_is_swa[il] == 0) continue;
@@ -1365,9 +1535,9 @@ public:
                         const size_t off = dst.size();
                         dst.resize(off + (size_t)np * row_b);
                         const uint8_t* bp = reinterpret_cast<const uint8_t*>(src);
-                        if (!async_copy(dst.data() + off, bp + (size_t)p0 * row_b, (size_t)seg1 * row_b, cudaMemcpyDeviceToHost, runner_->st)) return false;
+                        if (!async_copy(dst.data() + off, bp + (size_t)p0 * row_b, (size_t)seg1 * row_b, cudaMemcpyDeviceToHost, cpst)) return false;
                         if (seg2 > 0 &&
-                            !async_copy(dst.data() + off + (size_t)seg1 * row_b, bp, (size_t)seg2 * row_b, cudaMemcpyDeviceToHost, runner_->st)) return false;
+                            !async_copy(dst.data() + off + (size_t)seg1 * row_b, bp, (size_t)seg2 * row_b, cudaMemcpyDeviceToHost, cpst)) return false;
                         return true;
                     };
                     if (!copy_ds(dspark_->d_ctx_k[il], ck.dspark_k)) return fail();
@@ -1376,14 +1546,30 @@ public:
                 ck.dspark_frnn.resize(strata::ink::kInkHidden);
                 const int fr_slot = (seq_len - 1) % dspark_->frnn_cap;
                 if (!async_copy(ck.dspark_frnn.data(), dspark_->d_f_rnn + (size_t)fr_slot * strata::ink::kInkHidden,
-                                (size_t)strata::ink::kInkHidden * sizeof(float), cudaMemcpyDeviceToHost, runner_->st)) return fail();
+                                (size_t)strata::ink::kInkHidden * sizeof(float), cudaMemcpyDeviceToHost, cpst)) return fail();
             }
             ck.has_dspark = ds_save;
+            if (async_path) {
+                const int safe_slack = std::max(1, slack == 0x3fffffff ? 1 : slack);
+                ck.async_safe_pos = seq_len + safe_slack;
+                if (cudaEventRecord(ckpt_ev_[evi], cpst) != cudaSuccess) return fail();
+                ckpt_host_busy_[evi] = 1;
+                ckpt_pending_save_[evi] = 1;
+                ck.valid = true;
+                if (use_cap && slot < (int)ckpt_cap_valid_.size()) ckpt_cap_valid_[slot] = 0;
+                return true;
+            }
             if (!ckpt_sync()) { ck.valid = false; ck.has_dspark = false; return false; }
             ck.valid = true;
+            if (use_cap && slot < (int)ckpt_cap_valid_.size()) ckpt_cap_valid_[slot] = 0;
             return true;
         } catch (...) {
-            (void)ckpt_sync();
+            if (async_path) {
+                if (ckpt_st_) (void)cudaStreamSynchronize(ckpt_st_);
+                if (evi >= 0 && evi < (int)ckpt_host_busy_.size()) { ckpt_host_busy_[evi] = 0; ckpt_pending_save_[evi] = 0; }
+            } else {
+                (void)ckpt_sync();
+            }
             (void)cudaGetLastError();
             ck.valid = false;
             ck.has_dspark = false;
@@ -1442,6 +1628,12 @@ public:
             if (cudaMemcpyAsync(dst, src, bytes, kind, st) != cudaSuccess) { (void)cudaGetLastError(); return false; }
             return true;
         };
+        const bool async_restore = ckpt_async_ready() && slot < (int)ckpt_ev_.size() && ck_ev_index(shared, slot) < (int)ckpt_ev_.size() && ckpt_ev_[ck_ev_index(shared, slot)] != nullptr;
+        if (!model_.ls_active) {
+            // Settle any in-flight save/restore on this slot's host buffers before reusing them or overwriting device state.
+            wait_ckpt_host(false, slot);
+            wait_ckpt_host(true, slot);
+        }
         snap_active_[slot] = false;
         if (slot == 0) tree_snap_ready_ = false;
         auto fail = [&]() -> bool {
@@ -1524,8 +1716,53 @@ public:
             if (slot == 0) dspark_slot_ = -1;
             if (dspark_ && dspark_->df2) dspark_->df2->reset_slot(slot, seq_len);   // DFlash 2: the ring is rebuilt from the next ingest on
         }
+        if (async_restore) {
+            const int evi = ck_ev_index(shared, slot);
+            if (cudaEventRecord(ckpt_ev_[evi], runner_->st) != cudaSuccess) return invalidate();
+            ckpt_host_busy_[evi] = 1;
+            ckpt_pending_save_[evi] = 0;
+            return true;
+        }
         if (!ckpt_sync()) return invalidate();
         return true;
+    }
+
+    bool supports_shared_prefix_pool() const override {
+        return supports_shared_checkpoint() && can_park() && !model_.ls_active && d_sconv_snap_ != nullptr;
+    }
+    std::unique_ptr<ParkedState> park_shared_prefix(int slot, int seq_len) override {
+        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)shared_ckpts_.size()) return nullptr;
+        wait_ckpt_host(true, slot);
+        auto& ck = shared_ckpts_[slot];
+        if (!ck.valid || ck.seq_len != seq_len) return nullptr;
+        auto parked = std::make_unique<CudaParked>();
+        try {
+            parked->kv.resize(kv_park_bytes(seq_len));
+            if (!kv_park_io(true, slot, seq_len, parked->kv.data())) return nullptr;
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+        try {
+            parked->ck = clone_ckpt(ck);   // keep this slot's shared checkpoint for same-slot branches too
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+        return parked;
+    }
+    bool unpark_shared_prefix(int slot, int seq_len, ParkedState& st) override {
+        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || slot >= (int)shared_ckpts_.size()) return false;
+        auto* parked = dynamic_cast<CudaParked*>(&st);
+        if (!parked || !parked->ck.valid || parked->ck.seq_len != seq_len || parked->kv.size() != kv_park_bytes(seq_len)) return false;
+        wait_ckpt_host(false, slot);
+        wait_ckpt_host(true, slot);
+        if (!runner_->ensure_global_kv_cap(seq_len + 1)) return false;
+        if (!kv_park_io(false, slot, seq_len, parked->kv.data())) return false;
+        try {
+            shared_ckpts_[slot] = clone_ckpt(parked->ck);   // the pool block stays in host RAM for other slots
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        return restore_checkpoint(slot, seq_len, true);
     }
 
     // ---- #7620 (--slot-cache-mib): a slot's conversation parked in host RAM, and put back ----
@@ -1599,6 +1836,7 @@ public:
     bool can_park() const override { return initialized_ && !model_.ls_active; }
     std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
         if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
+        wait_ckpt_host(false, slot);
         auto& ck = prompt_ckpts_[slot];
         if (!ck.valid || ck.seq_len != seq_len) return nullptr;
         auto parked = std::make_unique<CudaParked>();
@@ -1647,6 +1885,8 @@ public:
         // The global K/V grows with the context: an engine that has just started (a conversation read back from a file) has not grown it to this conversation yet; the session that parked
         // a conversation in memory had. Grow it first (the same call the decode paths make); false (no room) = the caller reads the prompt from the start.
         if (!runner_->ensure_global_kv_cap(seq_len + 1)) return false;
+        wait_ckpt_host(false, slot);
+        wait_ckpt_host(true, slot);
         if (!kv_park_io(false, slot, seq_len, parked->kv.data())) return false;
         prompt_ckpts_[slot] = std::move(parked->ck);
         parked->ck = PromptCkpt{};
@@ -1753,6 +1993,34 @@ public:
             if (s < 0 || s >= max_slots_) continue;
             if (s < (int)prompt_ckpts_.size() && batch.pos[i] < prompt_ckpts_[s].seq_len) prompt_ckpts_[s].valid = false;
             if (s < (int)shared_ckpts_.size() && batch.pos[i] < shared_ckpts_[s].seq_len) shared_ckpts_[s].valid = false;
+        }
+        // Async checkpoint saves copy SWA/DSpark rings on a copy stream. They may overlap the next compute while the
+        // ring slots being read are still safe; wait (on the compute stream) before an overwrite or a new prompt.
+        if (ckpt_async_ready() && !ckpt_pending_save_.empty()) {
+            for (int s = 0; s < max_slots_; ++s) {
+                int smin = 0, smax = -1;
+                bool touched = false;
+                for (int i = 0; i < N; ++i) {
+                    if (batch.slot_ids[i] != s) continue;
+                    touched = true;
+                    if (smax < 0 || batch.pos[i] < smin) smin = batch.pos[i];
+                    if (batch.pos[i] > smax) smax = batch.pos[i];
+                }
+                if (!touched) continue;
+                for (int kind = 0; kind < 2; ++kind) {
+                    const bool shared = kind == 1;
+                    const int evi = ck_ev_index(shared, s);
+                    if (evi < 0 || evi >= (int)ckpt_pending_save_.size() || !ckpt_pending_save_[evi] || !ckpt_ev_[evi]) continue;
+                    const auto& vec = shared ? shared_ckpts_ : prompt_ckpts_;
+                    if (s >= (int)vec.size()) continue;
+                    const int seq = vec[s].seq_len;
+                    const int safe = vec[s].async_safe_pos > seq ? vec[s].async_safe_pos : seq;
+                    if (smin < seq || smax >= safe) {
+                        (void)cudaStreamWaitEvent(runner_->st, ckpt_ev_[evi], 0);
+                        ckpt_pending_save_[evi] = 0;
+                    }
+                }
+            }
         }
         // STRATA_INK_STEPTIME=1: where one decode token of the serving loop goes, with the graph kept (diagnostic, off by default):
         // host time between two steps (sampling, protocol, batch building), the step call's wall time (launches + head + top-K + sync)
@@ -2169,7 +2437,27 @@ public:
                     snap_M_[slot] = M;
                 } else {
                     const double vp_t_tree = vp ? ink_vp_now_ms() : 0.0;
+                    bool cap_this = false;
+                    int cap_seq = 0;
+                    const int oi_last = idxs[off + M - 1];
+                    if (async_prompt_ckpt_ && slot >= 0 && slot < (int)ckpt_hint_.size() && slot < (int)d_ckpt_cap_.size() && d_ckpt_cap_[slot] &&
+                        ckpt_hint_[slot] >= 0 && p0 + M - 1 == ckpt_hint_[slot] && batch.want_logits[oi_last]) {
+                        cap_this = true;
+                        cap_seq = ckpt_hint_[slot];
+                        wait_slot_ckpt_save_stream(slot);
+                        if (M == 1) {
+                            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                                runner_->d_sconv_pool_arr, d_ckpt_cap_[slot], slot, runner_->max_slots, true);
+                            if (cudaGetLastError() != cudaSuccess) cap_this = false;
+                        } else {
+                            runner_->ckpt_sconv_capture = d_ckpt_cap_[slot];
+                            runner_->ckpt_capture_m = M;
+                        }
+                    }
                     runner_->forward_seq(toks.data(), p0, M, slot, want_taps);
+                    runner_->ckpt_sconv_capture = nullptr;
+                    runner_->ckpt_capture_m = 0;
+                    if (cap_this && slot < (int)ckpt_cap_valid_.size()) { ckpt_cap_valid_[slot] = 1; ckpt_cap_seq_[slot] = cap_seq; }
                     if (vp) {
                         runner_->prof_collect_call();
                         for (int i = 0; i < 16; ++i) vprof_.acc_runner[i] += runner_->prof_call_ms[i];
@@ -2357,7 +2645,7 @@ public:
         }();
         if (env_maxdraft >= 0) cap = std::min(cap, env_maxdraft);
 #if defined(STRATA_INK_MAXWELL)
-        else cap = std::min(cap, 1);   // Maxwell: cap 1 measured best (19.9-20.2 vs 18.1-18.9 tok/s)
+        else cap = std::min(cap, anchor_pos >= 2048 ? 2 : 1);   // Maxwell: cap 1 wins at short context (fresh 4K +11%); cap 2 wins at >=2K prompt (p2630 neutral-to-+1.5%, p7848 +4-7%)
 #endif
         cap = std::min(cap, strata::ink::ink_dspark_rows_env() - 1);
         if (cap <= 0) return 0;
@@ -3377,6 +3665,7 @@ private:
     }
 
     void cleanup() {
+        teardown_ckpt_async();
 #if !defined(STRATA_INK_MAXWELL)
         if (bspec_)  { bspec_->free_all(); bspec_.reset(); }
         if (vit_) { vit_->release(); vit_.reset(); }
@@ -3395,17 +3684,6 @@ private:
         initialized_ = false;
     }
 
-    struct PromptCkpt {
-        bool valid = false;
-        bool has_dspark = false;
-        int seq_len = 0;
-        int swa_start = 0;
-        int swa_len = 0;
-        strata::ink::PinnedVec<float> sconv;
-        strata::ink::PinnedVec<uint8_t> swa_k, swa_v, swa_ksc, swa_vsc;
-        strata::ink::PinnedVec<uint8_t> dspark_k, dspark_v;
-        strata::ink::PinnedVec<float> dspark_frnn;
-    };
     // #7620: a parked conversation: the slot's prompt-end checkpoint and the global K/V up to it (kv_park_io's layout)
     struct CudaParked final : ParkedState {
         PromptCkpt ck;
@@ -3508,6 +3786,19 @@ private:
     std::vector<int> snap_M_;
     std::vector<PromptCkpt> prompt_ckpts_;
     std::vector<PromptCkpt> shared_ckpts_;
+    // Async checkpoint save / restore overlap and single-pass prefill capture.
+    cudaStream_t ckpt_st_ = nullptr;
+    std::vector<cudaEvent_t> ckpt_ready_ev_;    // compute->copy handoff, per slot/kind
+    std::vector<cudaEvent_t> ckpt_ev_;          // [prompt slots | shared slots]
+    std::vector<uint8_t> ckpt_host_busy_;        // last op on the host checkpoint buffers has not been synchronized
+    std::vector<uint8_t> ckpt_pending_save_;     // a D2H save is in flight and rings may still be read
+    std::vector<float*> d_sconv_stage_;          // per-slot device staging for async saves
+    std::vector<float*> d_ckpt_cap_;             // per-slot pre-last ShortConv capture
+    std::vector<int> ckpt_hint_;                 // prompt checkpoint seq_len hint (-1 none)
+    std::vector<uint8_t> ckpt_cap_valid_;
+    std::vector<int> ckpt_cap_seq_;
+    bool async_ckpt_save_ = true;
+    bool async_prompt_ckpt_ = false;
     bool tree_snap_ready_ = false;
     int tree_snap_p0_ = 0;
     int tree_snap_M_ = 0;

@@ -8,7 +8,7 @@ asset for deployment and build from source only when needed.
 
 Requirements:
 
-- Linux x86-64, NVIDIA Maxwell compute capability **5.2** (`sm_52`)
+- Linux or Windows x86-64, NVIDIA Maxwell compute capability **5.2** (`sm_52`)
 - CUDA 12.8 or 12.9 runtime/cuBLAS (CUDA 13 cannot compile or target Maxwell)
 - NVIDIA driver tested here: `580.178.04`; newer R580-series drivers are expected
 - Inkling 2 Mini SQ-10 `.strata` pack (~10.47 GB) — not bundled
@@ -21,6 +21,10 @@ Check the selected cards and their CUDA indices **first**:
 ./MaxTrata-<version>-linux-x86_64-sm52/bin/strata-inkling --gpu-probe
 ```
 
+On Windows use `MaxTrata-<version>-windows-x86_64-sm52\bin\strata-inkling.exe --gpu-probe`.
+Set environment variables in PowerShell with `$env:STRATA_INK_Q8ROW_F32 = "1"`
+instead of `export`.
+
 The JSON prints each CUDA device's name, `cc`, SMs, CUDA cores, clock,
 VRAM, bandwidth and P2P matrix. Use those CUDA indices with `--gpus`. Do not
 assume `nvidia-smi` indices match CUDA order: on the tested Z440 the CUDA order
@@ -32,11 +36,11 @@ list) uses the same build and planner, subject to VRAM/RAM.
 
 ## 2. Deploy from a release (recommended)
 
-A `v0.1*` tag publishes the Linux sm_52 archive and SHA-256 on the GitHub
-release page:
+A `v*` tag publishes the Linux and Windows sm_52 archives with SHA-256
+checksums on the GitHub release page:
 
 ```sh
-VERSION=0.1.0
+VERSION=0.2.0
 BASE="https://github.com/Chazyl/MaxTrata/releases/download/v${VERSION}"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52.tar.gz"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52.tar.gz.sha256"
@@ -45,12 +49,26 @@ tar -xzf "MaxTrata-${VERSION}-linux-x86_64-sm52.tar.gz"
 ENGINE="./MaxTrata-${VERSION}-linux-x86_64-sm52/bin/strata-inkling"
 ```
 
-The binary dynamically uses CUDA 12 runtime/cuBLAS libraries; install the CUDA
-12 runtime (or run inside an `nvidia/cuda:12.8.1-*-ubuntu24.04` container) and a
-suitable driver on the host.
+Windows (`PowerShell`):
 
-If the release does not exist yet, download the artifact named
-`MaxTrata-<version>-linux-x86_64-sm52` from the **Maxwell release** GitHub
+```powershell
+$VERSION = "0.2.0"
+$BASE = "https://github.com/Chazyl/MaxTrata/releases/download/v$VERSION"
+Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52.zip" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52.zip"
+Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52.zip.sha256" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52.zip.sha256"
+# Compare the printed SHA-256 with the first field of the .sha256 file, then:
+Expand-Archive "MaxTrata-$VERSION-windows-x86_64-sm52.zip"
+```
+
+The Linux binary dynamically uses CUDA 12 runtime/cuBLAS libraries; install the
+CUDA 12 runtime (or run inside an `nvidia/cuda:12.8.1-*-ubuntu24.04` container)
+and a suitable driver on the host. The Windows archive includes the CUDA 12
+runtime/cuBLAS DLLs when present in the build toolkit. The Windows package is
+CI-built and has not yet been validated on physical Maxwell hardware.
+
+If the release does not exist yet, download the matching artifact
+(`MaxTrata-<version>-linux-x86_64-sm52` or
+`MaxTrata-<version>-windows-x86_64-sm52`) from the **Maxwell release** GitHub
 Actions run, or build from source.
 
 ## 3. Build from source (fallback)
@@ -68,9 +86,13 @@ cmake --build build --target strata-inkling -j"$(nproc)"
 ./build/src/inkling2/strata-inkling --version
 ```
 
-The release workflow builds this in `nvidia/cuda:12.8.1-devel-ubuntu24.04`.
-`STRATA_INK_MAXWELL=ON` forces the sm_52 path; do not add CUDA 13 or other
-architectures to the single-GPU Maxwell build.
+On Windows, run the same CMake flags from an x64 Native Tools / Visual Studio
+developer PowerShell with Ninja, setting
+`-DCMAKE_CUDA_COMPILER="$env:CUDA_PATH\bin\nvcc.exe"` and
+`-DCUDAToolkit_ROOT="$env:CUDA_PATH"`. The release workflow builds Linux in
+`nvidia/cuda:12.8.1-devel-ubuntu24.04` and Windows on `windows-2022` with CUDA
+12.8.1. `STRATA_INK_MAXWELL=ON` forces the sm_52 path; do not add CUDA 13 or
+other architectures to the single-GPU Maxwell build.
 
 ## 4. Launch with maximum sm_52 throughput
 
@@ -82,7 +104,7 @@ export STRATA_INK_Q8ROW_F32=1       # fast Q8ROW dense decode (+~15%)
 export STRATA_INK_HEAD_SCREEN=1     # screened head path
 
 # 3 GPUs (best measured: 1x M5000 + 2x M2000)
-./MaxTrata-0.1.0-linux-x86_64-sm52/bin/strata-inkling --serve \
+./MaxTrata-0.2.0-linux-x86_64-sm52/bin/strata-inkling --serve \
   --native "$MODEL" --gpus 0,1,2 --ep-split 0.28 \
   --ctx 4096 --kv fp16 --draft on
 ```
@@ -111,12 +133,15 @@ export STRATA_INK_HEAD_SCREEN=1     # screened head path
 |---|---:|---|
 | `STRATA_INK_Q8ROW_F32=1` | off (opt-in) | Always enable on sm_52; fast dense decode |
 | `STRATA_INK_HEAD_SCREEN=1` | off (opt-in) | Always enable; screened top-k head |
-| `STRATA_INK_DSPARK_MAXDRAFT=1` | 1 | Keep at 1 on Maxwell; deeper drafts usually lose |
+| `STRATA_INK_DSPARK_MAXDRAFT` | 1 below 2048, 2 from 2048 | Keep 1 at short context; 2 wins at long context (p7848 +4-7%, p2630 neutral-to-+1.5%); long-context tokens can differ from 1 |
 | `STRATA_INK_DSPARK_ROWS=4` | 4 on Maxwell | Keep 4; 8 is slower |
 | `STRATA_INK_PROMPT_LOOKUP` | on | Leave on for repeated/suffix prompts; set `0` to disable |
 | `STRATA_INK_LOOKUP_MAXDRAFT` | 15 | Leave default for lookup matches |
 | `STRATA_INK_HOTSWAP=1` | off (opt-in) | Long 3-GPU prefill; +prefill, small decode effect |
 | `STRATA_INK_EP_PLACE=1` | off (opt-in) | Expected-work expert placement; faster prefill but changes cross-lane summation/token stream |
+| `--prefix-cache-mib N` | 0 (off) | Cross-slot shared-prefix pool in host RAM (CUDA, no layer split); 256-token block ~52-54 MiB |
+| `STRATA_INK_ASYNC_PROMPT_CKPT=1` | off (opt-in) | Single-pass prompt checkpoint capture; removes the `prompt_len-1` split |
+| `STRATA_INK_ASYNC_CKPT_SAVE=0` | on (CUDA) | Restore synchronous checkpoint copies for testing/debugging |
 | `STRATA_INK_PROF=1`, `STRATA_INK_HEAD_PROF=1`, `STRATA_INK_DSPARK_PROF=1` | off | Phase diagnostics; do not leave enabled for production throughput |
 | `STRATA_INK_BENCH_CAND=1` | off | Only with `--bench`, never in serving |
 
@@ -151,7 +176,7 @@ this hardware.
 ## 6. Minimal smoke checks for an agent
 
 ```sh
-ENGINE=./MaxTrata-0.1.0-linux-x86_64-sm52/bin/strata-inkling
+ENGINE=./MaxTrata-0.2.0-linux-x86_64-sm52/bin/strata-inkling
 "$ENGINE" --version
 "$ENGINE" --gpu-probe
 # Start the server, wait for READY on stdout, then stop after a request:

@@ -38,9 +38,9 @@ class Engine:
             if line.startswith("READY "):
                 break
 
-    def request(self, ids, pin=20, slot=None, ckpt=None, images=()):
+    def request(self, ids, pin=20, slot=None, ckpt=None, images=(), gen=None):
         self.prefill_progress = []
-        cmd = "GEN 3" if slot is None else f"BGEN {slot} 0"
+        cmd = f"GEN {3 if gen is None else gen}" if slot is None else f"BGEN {slot} {0 if gen is None else gen}"
         if pin is not None:
             cmd += f" pin={pin}"
         if ckpt is not None:
@@ -226,6 +226,108 @@ class SharedPrefix(unittest.TestCase):
         tokens, reuse = self.engine.request(B)
         self.assertEqual(reuse, 20)
         self.assertEqual(tokens, self.cold(B))
+
+
+class PrefixPool(unittest.TestCase):
+    """Cross-slot shared-prefix block pool (--prefix-cache-mib): pinned prefixes saved by one slot are restored into any slot."""
+
+    def engine(self, **env):
+        e = Engine(extra_env={"INK_TEST_PREFIX_CACHE_BYTES": "65536", **env})
+        self.addCleanup(e.close)
+        return e
+
+    def cold_first(self, ids):
+        e = Engine()
+        try:
+            return e.request(ids, pin=None)[0][0]
+        finally:
+            e.close()
+
+    def test_a_pinned_prefix_block_is_reused_across_slots(self):
+        e = self.engine()
+        self.assertEqual(e.request(A, pin=20, slot=0, gen=0)[1], 0)
+        t, reuse = e.request(B, pin=20, slot=1, gen=1)
+        self.assertEqual(reuse, 20)
+        self.assertEqual(len(t), 1)
+        self.assertEqual(t[0], self.cold_first(B))
+        # the prompt-end checkpoint of the branch that used the block still works
+        self.assertEqual(e.request(B, pin=None, slot=1, gen=0)[1], len(B) - 1)
+
+    def test_the_prompt_end_checkpoint_is_not_replaced_by_a_pool_restore(self):
+        e = self.engine()
+        e.request(A, pin=20, slot=0, gen=0)
+        t, reuse = e.request(A, pin=None, slot=0, gen=1)
+        self.assertEqual(reuse, len(A) - 1)
+        self.assertEqual(t[0], self.cold_first(A))
+        # the pool block survived the repeat
+        self.assertEqual(e.request(B, pin=20, slot=1, gen=0)[1], 20)
+
+    def test_the_longest_cached_block_wins(self):
+        e = self.engine()
+        p2 = PREFIX + [71, 72, 73, 74, 75, 76]
+        a2 = p2 + [81, 82, 83, 84]
+        e.request(A, pin=20, slot=0, gen=0)
+        e.request(a2, pin=26, slot=1, gen=0)
+        long_branch = p2 + [91, 92]
+        t, reuse = e.request(long_branch, pin=26, slot=0, gen=1)
+        self.assertEqual(reuse, 26)
+        self.assertEqual(t[0], self.cold_first(long_branch))
+        short_branch = PREFIX + [92, 93, 94, 95]
+        t, reuse = e.request(short_branch, pin=20, slot=1, gen=1)
+        self.assertEqual(reuse, 20)
+        self.assertEqual(t[0], self.cold_first(short_branch))
+
+    def test_the_least_recently_used_block_is_evicted_at_the_cap(self):
+        # a 20-token block is (20 + 20) * 8 + 64 = 384 bytes: 500 bytes hold one
+        e = Engine(extra_env={"INK_TEST_PREFIX_CACHE_BYTES": "500"})
+        self.addCleanup(e.close)
+        x = list(range(100, 120))
+        y = list(range(200, 220))
+        e.request(x + [21, 22, 23, 24], pin=20, slot=0, gen=0)
+        e.request(y + [31, 32, 33, 34], pin=20, slot=1, gen=0)
+        y_branch = y + [81, 82, 83, 84]
+        _, reuse = e.request(y_branch, pin=20, slot=0, gen=0)     # slot 0 held x locally: y comes from the pool
+        self.assertEqual(reuse, 20, "the newer block is still cached")
+        x_branch = x + [91, 92, 93, 94]
+        t, reuse = e.request(x_branch, pin=20, slot=1, gen=1)     # slot 1 held y locally: x was evicted from the pool
+        self.assertEqual(reuse, 0, "the older block was evicted")
+        self.assertEqual(t[0], self.cold_first(x_branch))
+
+    def test_a_block_that_cannot_be_restored_falls_back_to_prefill(self):
+        e = self.engine(INK_TEST_UNPARK_SHARED_FAILS="1")
+        e.request(A, pin=20, slot=0, gen=0)
+        t, reuse = e.request(B, pin=20, slot=1, gen=1)
+        self.assertEqual(reuse, 0)
+        self.assertEqual(t[0], self.cold_first(B))
+        # the slot that owned the block was not damaged
+        self.assertEqual(e.request(A, pin=None, slot=0, gen=1)[1], len(A) - 1)
+
+    def test_a_backend_without_the_pool_behaves_as_before(self):
+        e = Engine(extra_env={"INK_TEST_PREFIX_CACHE_MIB": "1", "INK_TEST_NO_PREFIX_POOL": "1"})
+        self.addCleanup(e.close)
+        self.assertEqual(e.info.get("prefix_cache_mib"), "0")
+        e.request(A, pin=20, slot=0, gen=0)
+        t, reuse = e.request(B, pin=20, slot=1, gen=1)
+        self.assertEqual(reuse, 0)
+        self.assertEqual(t[0], self.cold_first(B))
+
+    def test_nonfinite_output_purges_matching_pool_block(self):
+        e = self.engine(INK_TEST_NAN_ONCE="1")
+        _, reuse = e.request(A, pin=20, gen=3)
+        self.assertEqual(reuse, 0)
+        t, reuse = e.request(B, pin=20, slot=1, gen=1)
+        self.assertEqual(reuse, 0, "the poisoned block was cleared")
+        self.assertEqual(t[0], self.cold_first(B))
+
+    def test_bco_reset_keeps_the_global_pool_block(self):
+        e = self.engine()
+        e.request(A, pin=20, slot=0, gen=0)
+        e.p.stdin.write("BCO 0 1,2,3\n")
+        e.p.stdin.flush()
+        self.assertTrue(e.p.stdout.readline().startswith("BCOK 0 "))
+        t, reuse = e.request(B, pin=20, slot=1, gen=1)
+        self.assertEqual(reuse, 20)
+        self.assertEqual(t[0], self.cold_first(B))
 
 
 class TailLevel(unittest.TestCase):
