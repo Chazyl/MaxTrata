@@ -1,7 +1,7 @@
 <h1 align="center">MaxTrata</h1>
 
-<p align="center"><b>Local LLM inference on older NVIDIA Maxwell GPUs.</b><br>
-Built on Strata's Inkling engine, tuned for sm_52 cards with no Tensor Cores, no hardware FP16 math, and no DP4A.</p>
+<p align="center"><b>Strata's Inkling 2 Mini engine for NVIDIA Maxwell 2nd-gen GPUs (sm_52).</b><br>
+Tuned for cards with no Tensor Cores, no hardware FP16 math, and no DP4A. Pascal sm_61 is planned, not enabled.</p>
 
 <p align="center">
   <a href="#what-maxtrata-does">What it does</a> ·
@@ -13,10 +13,24 @@ Built on Strata's Inkling engine, tuned for sm_52 cards with no Tensor Cores, no
 </p>
 
 MaxTrata is a community fork of [Strata](https://github.com/Niko1221/Strata)'s
-`strata-inkling` engine aimed at NVIDIA Maxwell (`sm_52`) hardware. It runs
+`strata-inkling` engine — the Inkling 2 Mini (`.strata` v1.1) shape engine —
+targeting NVIDIA Maxwell 2nd-gen (`sm_52`) hardware only today. It runs
 [Inkling 2 Mini](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)
 SQ-10 `.strata` packs locally, keeps MoE experts in VRAM across one to four GPUs,
 and falls back to host memory when they do not all fit.
+
+### Supported models and GPU targets
+
+| GPU target | Status | Supported model |
+|---|---|---|
+| NVIDIA Maxwell 2nd-gen `sm_52` (compiled `52-real`) | **Supported** — Linux/Windows x86-64, CUDA 12.8/12.9; tested on M5000 + M2000 | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated) |
+| NVIDIA Maxwell `sm_50` / `sm_53` | Not supported | — |
+| NVIDIA Pascal `sm_61` (P4000/P40/P4/GTX 10-series) | **Planned / upcoming** — not built or enabled yet | Inkling 2 Mini is the intended target; not yet validated |
+| Other Strata models or backends | Not supported by MaxTrata | Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, NemoChonk, etc.; desktop app, AMD/SYCL/Metal and vision are not claimed |
+
+Only the **Inkling 2 Mini SQ-10** pack is physically tested here; other Inkling
+tiers are not claimed. MaxTrata ports the Inkling 2 Mini kernel families, not
+the full Strata product.
 
 MaxTrata is independent of Strata and Basalt. It keeps Strata's MIT licence and
 gratefully builds on Strata's engine and pack format. The README layout takes
@@ -28,6 +42,18 @@ READMEs.
 - **Runs Inkling 2 Mini on Maxwell.** Stock Strata's Inkling backend targets
   compute capability 7.0+, Blackwell, and modern FP16/BF16/tensor paths. MaxTrata
   adds an sm_52 build path with FP32 fallbacks and Maxwell-specific kernels.
+  The ported kernel families are:
+  - **Dense/decode (`ink_maxwell_kernels.cuh`):** Q8ROW small-M GEMV/controller
+    kernels and argmax, plus shared mixed Q8ROW/BF16 paths.
+  - **MoE and prefill:** 32-token shared-weight S_K prefill tiles, S_K MoE,
+    SF4 shared-weight prefill/GEMV, and direct F32 dequantization for cuBLAS.
+  - **Attention:** prefill KV/bias sharing, tiled long-context prefill, M=2
+    shared verify attention, and split draft attention.
+  - **Speculative decode:** DSpark draft/verify kernels
+    (`ink_dspark_kernels.cuh`), prompt-lookup drafting, and screened head/top-k
+    paths (`ink_head_screen.cuh`).
+  - **Memory formats and transport:** software E4M3 FP8 K/V (opt-in), peer
+    transport, host hybrid fallback, and opt-in ep3 hotswap/placement.
 - **Speeds up decode without Tensor Cores.** Quantized weights are decoded with
   integer/bit operations (LOP3, PRMT, SHFL lookup tables, magic-float mantissa
   injection for int8-to-float) and accumulated on the FP32 pipe; activations and
@@ -190,7 +216,7 @@ tuning scenarios:
 - `ink_q8row_f32`: enable `STRATA_INK_Q8ROW_F32=1`
 - `ink_head_screen`: enable `STRATA_INK_HEAD_SCREEN=1`
 - `ink_ep_parallel`: multi-GPU expert parallel with engine auto-placement
-- `ink_hotswap`: opt-in hot-expert swaps for long prefill on 3 Maxwell GPUs
+- `ink_hotswap`: hot-expert swaps for long prefill on 3 Maxwell GPUs (`STRATA_INK_HOTSWAP=auto` turns them on at 16K+ context)
 
 Inspect them with `strata tune --help` (or `strata tune auto`). Hardware-specific
 hotswap and expected-work placement remain opt-in; explicit user flags win.

@@ -1,14 +1,19 @@
 # Agent deployment and sm_52 tuning guide
 
 This is the fast path for an agent deploying MaxTrata on NVIDIA Maxwell
-(`sm_52`) GPUs. It complements the project [README](README.md); use the release
-asset for deployment and build from source only when needed.
+2nd-gen (`sm_52`) GPUs. **Supported model:** Inkling 2 Mini (`SQ-10` `.strata`
+pack validated) only; other Strata models are not supported. MaxTrata ports
+Strata's `strata-inkling` Inkling 2 Mini kernel families to `sm_52` only;
+Pascal `sm_61` is planned and not enabled yet. It complements the project
+[README](README.md); use the release asset for deployment and build from source
+only when needed.
 
 ## 1. Check the machine first
 
 Requirements:
 
-- Linux or Windows x86-64, NVIDIA Maxwell compute capability **5.2** (`sm_52`)
+- Linux or Windows x86-64, NVIDIA Maxwell 2nd-gen compute capability **5.2**
+  (`sm_52`; not `sm_50`/`sm_53`, and not Pascal `sm_61` yet)
 - CUDA 12.8 or 12.9 runtime/cuBLAS (CUDA 13 cannot compile or target Maxwell)
 - NVIDIA driver tested here: `580.178.04`; newer R580-series drivers are expected
 - Inkling 2 Mini SQ-10 `.strata` pack (~10.47 GB) — not bundled
@@ -137,9 +142,9 @@ export STRATA_INK_HEAD_SCREEN=1     # screened head path
 | `STRATA_INK_DSPARK_ROWS=4` | 4 on Maxwell | Keep 4; 8 is slower |
 | `STRATA_INK_PROMPT_LOOKUP` | on | Leave on for repeated/suffix prompts; set `0` to disable |
 | `STRATA_INK_LOOKUP_MAXDRAFT` | 15 | Leave default for lookup matches |
-| `STRATA_INK_HOTSWAP=1` | off (opt-in) | Long 3-GPU prefill; +prefill, small decode effect |
+| `STRATA_INK_HOTSWAP=1` or `auto` | off (opt-in) | Long 3-GPU prefill; +prefill, small decode effect. `auto` = only on the 3-GPU all-VRAM plan at 16K+ context |
 | `STRATA_INK_EP_PLACE=1` | off (opt-in) | Expected-work expert placement; faster prefill but changes cross-lane summation/token stream |
-| `--prefix-cache-mib N` | 0 (off) | Cross-slot shared-prefix pool in host RAM (CUDA, no layer split); 256-token block ~52-54 MiB |
+| `--prefix-cache-mib N|auto` | 0 in the engine (the Terminal passes `auto`) | Cross-slot shared-prefix pool in host RAM (CUDA, no layer split); 256-token block ~52-54 MiB. `auto` sizes it from free RAM (at most 1024 MiB, off without headroom) |
 | `STRATA_INK_ASYNC_PROMPT_CKPT=1` | off (opt-in) | Single-pass prompt checkpoint capture; removes the `prompt_len-1` split |
 | `STRATA_INK_ASYNC_CKPT_SAVE=0` | on (CUDA) | Restore synchronous checkpoint copies for testing/debugging |
 | `STRATA_INK_PROF=1`, `STRATA_INK_HEAD_PROF=1`, `STRATA_INK_DSPARK_PROF=1` | off | Phase diagnostics; do not leave enabled for production throughput |
@@ -159,7 +164,7 @@ this hardware.
   used when the pair passes the probe; M5000↔M2000 on the tested rig falls back
   to pinned-host transport. `--gpu-probe` shows the matrix.
 - **Long prompts:** on 3 Maxwell GPUs with a long context, try
-  `STRATA_INK_HOTSWAP=1` (opt-in, 3-GPU all-VRAM path). If token output changes
+  `STRATA_INK_HOTSWAP=auto` (or `=1`; opt-in, 3-GPU all-VRAM path). If token output changes
   compared with a strict baseline, that is expected from placement/summation
   order; do not use opt-in placement when bit-identical cross-run output is
   required.
