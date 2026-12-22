@@ -1,12 +1,12 @@
 # Agent deployment and sm_52 tuning guide
 
 This is the fast path for an agent deploying MaxTrata on NVIDIA Maxwell
-2nd-gen (`sm_52`) GPUs. **Supported model:** Inkling 2 Mini (`SQ-10` `.strata`
-pack validated) only; other Strata models are not supported. MaxTrata ports
-Strata's `strata-inkling` Inkling 2 Mini kernel families to `sm_52` only;
-Pascal `sm_61` is planned and not enabled yet. It complements the project
-[README](README.md); use the release asset for deployment and build from source
-only when needed.
+2nd-gen (`sm_52`) GPUs. **Supported model today:** Inkling 2 Mini (`SQ-10`
+`.strata` pack validated) only. **Upcoming:** Qwen4-35B-A3B is planned for both
+`sm_52` and `sm_61` (not supported or validated yet). MaxTrata ports Strata's
+`strata-inkling` Inkling 2 Mini kernel families to `sm_52` only; Pascal `sm_61`
+is planned and not enabled yet. It complements the project [README](README.md);
+use the release asset for deployment and build from source only when needed.
 
 ## 1. Check the machine first
 
