@@ -3,7 +3,7 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
-## [Unreleased]
+## [0.2.1] - 2026-12-23
 
 ### Added
 
@@ -14,6 +14,8 @@ latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
   the Terminal passes `auto` for a CUDA Inkling server, and the run config key
   `prefix_cache_mib` sets a number instead (0 turns it off). The pool logs the
   cost of each kept and restored block.
+- **Batched MoE profiling:** `STRATA_INK_MOE_VERIFY_PROF=1` now reports the MoE
+  phases for multi-slot batched decode as well as single-sequence decode.
 
 ### Changed
 
@@ -25,6 +27,9 @@ latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
   one full prefill chunk. A swap after a single 350-token chunk measured a 6%
   prefill loss (no later chunk to win back the copy), so it waits for a full
   chunk.
+- **Host K/V tail prefill sharing:** when prefill reads a mapped-host K/V tail,
+  one KV tile is shared across 32 query rows instead of 16, halving mapped-host
+  K/V reads per prefill chunk.
 - Recorded fresh same-build hotswap/placement prefill numbers and the
   summation-order parity analysis (why hotswap can flip near-tie tokens, and
   why a canonical placement-invariant reduction is not wired) in
