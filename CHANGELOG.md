@@ -3,6 +3,33 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## [Unreleased]
+
+### Added
+
+- **`--prefix-cache-mib auto`:** the cross-slot prefix pool is sized from the host
+  RAM free at serve start (256 MiB + 64 MiB per slot, after reserving the larger
+  of 4 GiB and a quarter of it, capped at 1,024 MiB; `STRATA_INK_PREFIX_CACHE_MAX_MIB`
+  changes the cap; off under 128 MiB of headroom). The engine default stays 0 (off);
+  the Terminal passes `auto` for a CUDA Inkling server, and the run config key
+  `prefix_cache_mib` sets a number instead (0 turns it off). The pool logs the
+  cost of each kept and restored block.
+
+### Changed
+
+- **Hotswap `auto` mode:** `STRATA_INK_HOTSWAP=auto` turns the ep3 hotswap on only
+  on the Maxwell 3-GPU all-VRAM plan with a configured context of 16K or more
+  (the `strata tune` gate); `=1` still forces it. The tune scenario
+  `ink_hotswap` now asks for `auto`.
+- **Hotswap first trigger:** the default `STRATA_INK_HOTSWAP_MIN_TOKENS` is 512,
+  one full prefill chunk. A swap after a single 350-token chunk measured a 6%
+  prefill loss (no later chunk to win back the copy), so it waits for a full
+  chunk.
+- Recorded fresh same-build hotswap/placement prefill numbers and the
+  summation-order parity analysis (why hotswap can flip near-tie tokens, and
+  why a canonical placement-invariant reduction is not wired) in
+  `docs/INKLING_MAXWELL.md`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

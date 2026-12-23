@@ -1439,8 +1439,8 @@ __device__ __forceinline__ uint2 ink_pf_pack_h4(float4 f) {
     return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
 }
 
-template <int FMT, bool SWA>
-__global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
+template <int FMT, bool SWA, int ROWS>
+__global__ void __launch_bounds__(ROWS * 8) k_ink_flash_gqa_pf_tile(
     const float* __restrict__ q,
     const float* __restrict__ rel_table,
     const float* __restrict__ sinks,
@@ -1451,7 +1451,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
     float* __restrict__ out,
     int M) {
     constexpr int BK = 32;
-    constexpr int ROWS = 16;
+    constexpr int WARPS = ROWS / 4;
     const int kh = blockIdx.y;
     const int tile = gridDim.x - 1 - blockIdx.x;
     const int m_first = tile * ROWS;
@@ -1477,8 +1477,8 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
 
     __shared__ __align__(16) uint2 sm_k[BK][2][8][2];
     __shared__ __align__(16) uint2 sm_v[BK][2][8][2];
-    __shared__ __align__(16) float4 sm_s[4][4][BK];
-    __shared__ __align__(16) float4 sm_b[4][4][BK];
+    __shared__ __align__(16) float4 sm_s[WARPS][4][BK];
+    __shared__ __align__(16) float4 sm_b[WARPS][4][BK];
 
     const int units[4] = {sub, sub + 8, sub + 16, sub + 24};
     float4 qv[3][4];
@@ -1503,7 +1503,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
         const int kc = min(BK, k_hi - kt);
         const int nunits = kc * 32;
         int rpos = ring0;
-        for (int u = tid; u < nunits; u += 128) {
+        for (int u = tid; u < nunits; u += WARPS * 32) {
             const int kl = u >> 5;
             const int us = u & 31;
             const int sub_w = us & 7;
@@ -1514,7 +1514,7 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
             if constexpr (SWA) {
                 stride = cap;
                 pos_l = rpos;
-                rpos += 4;
+                rpos += WARPS;
                 if (rpos >= cap) rpos -= cap;
             } else {
                 use_host = (kv.host_cap > 0 && kp >= kv.dev_cap);
@@ -1778,11 +1778,14 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_pf_tile(
 inline void ink_launch_flash_gqa_pf_tile(
     cudaStream_t st, const float* q, const float* rel_table, const float* sinks, const float* gate_attn,
     const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos, float* out, int M) {
-    const dim3 gr((M + 15) / 16, kInkKVHeads);
+    const dim3 gr16((M + 15) / 16, kInkKVHeads);
+    const dim3 gr32((M + 31) / 32, kInkKVHeads);
     const bool swa = kv.is_swa;
+    const bool host = !swa && kv.host_cap > 0;   // a host K/V tail pays per row tile: share the tile across 32 rows
 #define INK_PFTILE_CASE(FMT_)                                                                                       \
-    if (swa) k_ink_flash_gqa_pf_tile<FMT_, true><<<gr, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M); \
-    else     k_ink_flash_gqa_pf_tile<FMT_, false><<<gr, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M);
+    if (swa)        k_ink_flash_gqa_pf_tile<FMT_, true, 16><<<gr16, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M); \
+    else if (host)  k_ink_flash_gqa_pf_tile<FMT_, false, 32><<<gr32, 256, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M); \
+    else            k_ink_flash_gqa_pf_tile<FMT_, false, 16><<<gr16, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M);
     switch (kv.kv_fmt) {
         case 0: INK_PFTILE_CASE(0) break;
         case 1: INK_PFTILE_CASE(1) break;

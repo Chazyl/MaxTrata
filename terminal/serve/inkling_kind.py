@@ -463,6 +463,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
     args = fit_vision_reader(args, cfg, info, announce)
     args = slot_cache_args(args, cfg, exe, announce)
+    args = prefix_cache_args(args, cfg, exe, announce)
     args = conversation_cache_args(args, cfg, exe, announce)
     return args
 
@@ -512,6 +513,33 @@ def conversation_cache_args(args: list, cfg: dict, exe: str | None, announce: bo
     if announce:
         print(f"[strata] conversation cache on disk: up to {gb:g} GB in {d} (a chat continues after a restart; \"conversation_cache_gb\": 0 turns it off)", flush=True)
     return args + ["--conversation-cache-dir", str(d), "--conversation-cache-gb", f"{gb:g}"]
+
+
+def prefix_cache_args(args: list, cfg: dict, exe: str | None, announce: bool = True) -> list:
+    """The cross-slot prefix pool in host RAM (`--prefix-cache-mib`): the run config's "prefix_cache_mib" MiB, or "auto"
+    by default (inkling_family.PREFIX_CACHE_DEFAULT: the engine sizes a bounded pool from the RAM free at start, and
+    keeps none when there is no headroom), only for an engine that has the option and only on CUDA (the pool's hooks
+    exist there alone; other backends would just print that it is off).  0 turns it off; an option already in the
+    arguments (the person's own) wins."""
+    if "--prefix-cache-mib" in args or cfg.get("backend") in ("hip", "sycl", "metal", "cpu"):
+        return args
+    from strata_control import inkling_family
+    mib = cfg.get("prefix_cache_mib")
+    if mib is None:
+        mib = inkling_family.PREFIX_CACHE_DEFAULT
+    if isinstance(mib, bool) or not (mib == "auto" or (isinstance(mib, int) and mib > 0)):
+        return args
+    try:
+        with open(str(exe), "rb") as f:
+            known = b"--prefix-cache-mib" in f.read()
+    except (OSError, TypeError):
+        known = False
+    if not known:
+        return args
+    if announce:
+        what = "sized from free RAM at start (at most 1024 MiB)" if mib == "auto" else f"up to {mib} MiB"
+        print(f"[strata] prefix cache: {what} of RAM keep a pinned shared prefix once and give it to every slot", flush=True)
+    return args + ["--prefix-cache-mib", str(mib)]
 
 
 def slot_cache_args(args: list, cfg: dict, exe: str | None, announce: bool = True) -> list:

@@ -3944,7 +3944,7 @@ struct InkCudaRunner {
     int hotswap_rounds = 0;
     int hotswap_max_rounds = 1;
     int hotswap_max_swaps = 256;
-    int hotswap_min_tokens = 256;
+    int hotswap_min_tokens = 512;   // one full prefill chunk: a swap after a single short chunk was measured a net loss
     double hotswap_peer_cost = 3.5;
     bool hotswap_log = false;
     int hotswap_total_swaps = 0;
@@ -5382,8 +5382,10 @@ struct InkCudaRunner {
             INK_CK(cudaSetDevice(m.primary_gpu));
         }
         bool hs_requested = false;
+        bool hs_auto = false;
         {
             const char* hs = std::getenv("STRATA_INK_HOTSWAP");
+            hs_auto = hs && std::strcmp(hs, "auto") == 0;
             hs_requested = hs && hs[0] != '\0' && hs[0] != '0';
             if (hs_requested) {
                 if (const char* e = std::getenv("STRATA_INK_HOTSWAP_MIN_TOKENS")) { const int v = std::atoi(e); if (v > 0) hotswap_min_tokens = v; }
@@ -5394,15 +5396,33 @@ struct InkCudaRunner {
             }
         }
         const size_t hs_keys = (size_t)m.man.c.n_phys * (size_t)kInkExperts;
-        const bool hs_eligible = hs_requested && m.ep2_active && m.n_peers == 2 && m.peer_gpu[1] >= 0 &&
+        // auto: on only where the hardware plan and the configured context make the swap pay off (Maxwell
+        // ep3 all-VRAM at 16K+, the same gate `strata tune` uses); =1 stays a plain opt-in with no gate.
+        const int hs_ctx = kv_req_ctx > 0 ? kv_req_ctx : max_ctx;
+#if defined(STRATA_INK_MAXWELL)
+        const bool hs_auto_ok = !hs_auto || hs_ctx >= 16384;
+#else
+        const bool hs_auto_ok = !hs_auto;
+#endif
+        const bool hs_eligible = hs_requested && hs_auto_ok && m.ep2_active && m.n_peers == 2 && m.peer_gpu[1] >= 0 &&
                                  m.n_host_experts == 0 && !m.ls_active && m.hotswap_meta_ready &&
                                  m.man.c.n_experts == kInkExperts &&
                                  m.hotswap_body_bytes.size() == hs_keys &&
                                  m.hotswap_exp0.size() == hs_keys && m.hotswap_exp1.size() == hs_keys && m.hotswap_exp2.size() == hs_keys;
         hotswap_on = hs_eligible && hotswap_max_rounds > 0 && hotswap_max_swaps > 0;
         if (hs_requested && !hotswap_on) {
-            std::fprintf(stderr, "[HotSwap] off: needs ep3 all-VRAM (ep2=%d peers=%d host=%zu ls=%d meta=%d)\n",
-                         (int)m.ep2_active, m.n_peers, m.n_host_experts, (int)m.ls_active, (int)m.hotswap_meta_ready);
+            if (hs_auto && !hs_auto_ok) {
+#if defined(STRATA_INK_MAXWELL)
+                std::fprintf(stderr, "[HotSwap] auto: off (ctx %d < 16384)\n", hs_ctx);
+#else
+                std::fprintf(stderr, "[HotSwap] auto: off (not a Maxwell build)\n");
+#endif
+            } else {
+                std::fprintf(stderr, "[HotSwap] off: needs ep3 all-VRAM (ep2=%d peers=%d host=%zu ls=%d meta=%d)\n",
+                             (int)m.ep2_active, m.n_peers, m.n_host_experts, (int)m.ls_active, (int)m.hotswap_meta_ready);
+            }
+        } else if (hotswap_on && hs_auto) {
+            std::fprintf(stderr, "[HotSwap] auto: on (ep3 all-VRAM, ctx %d)\n", hs_ctx);
         }
         if (hotswap_on) {
             hotswap_done = false;
@@ -10353,7 +10373,7 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_slots, slot_buf + B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, slot_buf + 2 * B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !verify_prof && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !verify_prof && !m.hybrid.moeprof.on && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{B, 10, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
@@ -10391,8 +10411,11 @@ struct InkCudaRunner {
             if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(B, m.d_sec4, m.d_experts, st);
             return;
         }
+        const bool mp_step = m.hybrid.moeprof.on && B >= 2 && B <= 16;
+        if (mp_step) m.hybrid.moeprof.begin_step();
         emit_48_visits(B, 1, 0, 0, want_taps);
         if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(B, m.d_sec4, m.d_experts, st);
+        if (mp_step) m.hybrid.moeprof.end_step(st);
         if (prof_enabled) {   // STRATA_INK_PROF=1: the batched decode step, every 50 steps
             prof_flush();
             if (++prof_steps % 50 == 0) {

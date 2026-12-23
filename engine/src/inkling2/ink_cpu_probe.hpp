@@ -63,6 +63,63 @@ inline double ink_cpu_measure_bandwidth_gbps() {
     return best;
 }
 
+/// (total, available) host RAM in bytes, cgroup-aware on Linux; (0, 0) where it cannot be read.
+inline void ink_host_ram_bytes(uint64_t& mt, uint64_t& ma) {
+    mt = 0;
+    ma = 0;
+#if defined(__linux__)
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) mt = kb * 1024ull;
+            else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) ma = kb * 1024ull;
+        }
+        std::fclose(f);
+    }
+    if (FILE* fm = std::fopen("/sys/fs/cgroup/memory.max", "r")) {
+        char buf[64] = {};
+        if (std::fgets(buf, sizeof(buf), fm) && buf[0] >= '0' && buf[0] <= '9') {
+            const uint64_t lim = std::strtoull(buf, nullptr, 10);
+            uint64_t cur = 0;
+            if (FILE* fc = std::fopen("/sys/fs/cgroup/memory.current", "r")) {
+                unsigned long long cur_u = 0;
+                if (std::fscanf(fc, "%llu", &cur_u) == 1) cur = (uint64_t)cur_u;
+                std::fclose(fc);
+            }
+            if (lim > 0) {
+                const uint64_t avail = lim > cur ? (lim - cur) : 0;
+                if (ma == 0 || avail < ma) ma = avail;
+                if (mt == 0 || lim < mt) mt = lim;
+            }
+        }
+        std::fclose(fm);
+    }
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        mt = (uint64_t)ms.ullTotalPhys;
+        ma = (uint64_t)ms.ullAvailPhys;
+    }
+#elif defined(__APPLE__)
+    {
+        int64_t mem = 0;
+        size_t ml = sizeof(mem);
+        if (sysctlbyname("hw.memsize", &mem, &ml, nullptr, 0) == 0 && mem > 0) mt = (uint64_t)mem;
+        const long page = sysconf(_SC_PAGESIZE);
+        const uint64_t pg = page > 0 ? (uint64_t)page : 4096ull;
+        int32_t free_pages = 0, inactive_pages = 0;
+        size_t l1 = sizeof(free_pages), l2 = sizeof(inactive_pages);
+        if (sysctlbyname("vm.page_free_count", &free_pages, &l1, nullptr, 0) != 0) free_pages = 0;
+        if (sysctlbyname("vm.page_inactive_count", &inactive_pages, &l2, nullptr, 0) != 0) inactive_pages = 0;
+        if (free_pages > 0) ma = (uint64_t)free_pages * pg;
+        if (inactive_pages > 0) ma += (uint64_t)inactive_pages * pg;
+        if (ma > mt && mt > 0) ma = mt;
+    }
+#endif
+}
+
 inline strata::core::InkCpuHw ink_probe_cpu_hw() {
     strata::core::InkCpuHw h;
     const auto& caps = strata::quant::caps();
@@ -74,6 +131,7 @@ inline strata::core::InkCpuHw ink_probe_cpu_hw() {
     h.physical_cores = h.logical_cores;
     h.model = "unknown";
     uint64_t mt = 0, ma = 0;
+    ink_host_ram_bytes(mt, ma);
 #if defined(__linux__)
     if (FILE* f = std::fopen("/proc/cpuinfo", "r")) {
         char line[512];
@@ -102,62 +160,9 @@ inline strata::core::InkCpuHw ink_probe_cpu_hw() {
         cores.erase(std::unique(cores.begin(), cores.end()), cores.end());
         if (!cores.empty()) h.physical_cores = (int)cores.size();
     }
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) mt = kb * 1024ull;
-            else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) ma = kb * 1024ull;
-        }
-        std::fclose(f);
-    }
-    if (FILE* fm = std::fopen("/sys/fs/cgroup/memory.max", "r")) {
-        char buf[64] = {};
-        if (std::fgets(buf, sizeof(buf), fm) && buf[0] >= '0' && buf[0] <= '9') {
-            const uint64_t lim = std::strtoull(buf, nullptr, 10);
-            uint64_t cur = 0;
-            if (FILE* fc = std::fopen("/sys/fs/cgroup/memory.current", "r")) {
-                unsigned long long cur_u = 0;
-                if (std::fscanf(fc, "%llu", &cur_u) == 1) cur = (uint64_t)cur_u;
-                std::fclose(fc);
-            }
-            if (lim > 0) {
-                const uint64_t avail = lim > cur ? (lim - cur) : 0;
-                if (ma == 0 || avail < ma) ma = avail;
-                if (mt == 0 || lim < mt) mt = lim;
-            }
-        }
-        std::fclose(fm);
-    }
-    h.ram_total_bytes = mt;
-    h.ram_available_bytes = ma;
-#elif defined(_WIN32)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) {
-        mt = (uint64_t)ms.ullTotalPhys;
-        ma = (uint64_t)ms.ullAvailPhys;
-    }
-    h.ram_total_bytes = mt;
-    h.ram_available_bytes = ma;
-#elif defined(__APPLE__)
-    {
-        int64_t mem = 0;
-        size_t ml = sizeof(mem);
-        if (sysctlbyname("hw.memsize", &mem, &ml, nullptr, 0) == 0 && mem > 0) mt = (uint64_t)mem;
-        const long page = sysconf(_SC_PAGESIZE);
-        const uint64_t pg = page > 0 ? (uint64_t)page : 4096ull;
-        int32_t free_pages = 0, inactive_pages = 0;
-        size_t l1 = sizeof(free_pages), l2 = sizeof(inactive_pages);
-        if (sysctlbyname("vm.page_free_count", &free_pages, &l1, nullptr, 0) != 0) free_pages = 0;
-        if (sysctlbyname("vm.page_inactive_count", &inactive_pages, &l2, nullptr, 0) != 0) inactive_pages = 0;
-        if (free_pages > 0) ma = (uint64_t)free_pages * pg;
-        if (inactive_pages > 0) ma += (uint64_t)inactive_pages * pg;
-        if (ma > mt && mt > 0) ma = mt;
-    }
-    h.ram_total_bytes = mt;
-    h.ram_available_bytes = ma;
 #endif
+    h.ram_total_bytes = mt;
+    h.ram_available_bytes = ma;
     h.bandwidth_gbps = ink_cpu_measure_bandwidth_gbps();
     return h;
 }

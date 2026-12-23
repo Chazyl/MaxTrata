@@ -581,7 +581,9 @@ struct ServeConfig {
     // and read back by the first request that continues it, also after a restart. Files of another model, engine build or K/V layout are ignored and removed; the folder is capped (LRU).
     std::string conv_cache_dir;
     int64_t conv_cache_bytes = 0;
-    // --prefix-cache-mib N (opt-in, 0 = off): host RAM cap for the cross-slot shared-prefix block pool (CUDA without a layer split, and mocks).
+    // --prefix-cache-mib N|auto (opt-in, 0 = off): host RAM cap for the cross-slot shared-prefix block pool (CUDA without a layer split, and mocks).
+    // kPrefixCacheAuto (-1) is sized from the host RAM free when the serve loop starts (ink_prefix_cache_auto_bytes); a caller that leaves it
+    // unresolved gets no pool (it is not > 0).
     int64_t prefix_cache_bytes = 0;
     std::string version = "0.1.83";
 };
@@ -601,6 +603,28 @@ inline int prompt_ckpt_position(const std::vector<int32_t>& ids, int64_t tail_ro
 
 constexpr int kLookupAbsMaxCap = 15;     // verify M = drafts + 1 <= 16
 constexpr int kLookupDefaultMaxCap = 15; // STRATA_INK_LOOKUP_MAXDRAFT overrides (clamped 1..15)
+
+// --prefix-cache-mib auto: a bounded cross-slot prefix pool from the host RAM free at serve start. The pool only ever holds
+// pinned text prefixes (a client that marks a shared prefix), so `auto` costs nothing until one is pinned; the budget keeps a
+// large margin free for the loaded model and everything else, scales a little with the slots, and is capped.
+constexpr int64_t kPrefixCacheAuto = -1;
+constexpr int64_t kPrefixCacheAutoBase = 256ll << 20;      // one full-window block (about 180-250 MiB) and a 256-token one fit
+constexpr int64_t kPrefixCacheAutoPerSlot = 64ll << 20;
+constexpr int64_t kPrefixCacheAutoCap = 1024ll << 20;      // STRATA_INK_PREFIX_CACHE_MAX_MIB changes it
+constexpr int64_t kPrefixCacheAutoMin = 128ll << 20;       // less than that (two 256-token blocks) is not worth the copies
+inline int64_t ink_prefix_cache_auto_bytes(uint64_t avail_bytes, int slots, int64_t cap_bytes) {
+    if (cap_bytes <= 0) cap_bytes = kPrefixCacheAutoCap;
+    // The reserve is the larger of 4 GiB and a quarter of what is free: other programs and the page cache keep their room.
+    const uint64_t reserve = std::max<uint64_t>(4ull << 30, avail_bytes / 4);
+    const uint64_t headroom = avail_bytes > reserve ? avail_bytes - reserve : 0;
+    const int64_t want = kPrefixCacheAutoBase + kPrefixCacheAutoPerSlot * std::max(1, slots);
+    int64_t budget = std::min(want, cap_bytes);
+    if (static_cast<uint64_t>(budget) > headroom) budget = static_cast<int64_t>(headroom & ~((1ull << 20) - 1));
+    return budget >= kPrefixCacheAutoMin ? budget : 0;
+}
+inline int64_t ink_prefix_cache_resolve(int64_t requested, uint64_t avail_bytes, int slots, int64_t cap_bytes) {
+    return requested == kPrefixCacheAuto ? ink_prefix_cache_auto_bytes(avail_bytes, slots, cap_bytes) : std::max<int64_t>(0, requested);
+}
 
 inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& backend) {
     const InkCfg& c = mf.m.c;
@@ -1129,6 +1153,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 PrefixBlock& pb = prefix_pool[static_cast<size_t>(idx)];
                 park_current(rq);                                  // preserve the slot's own conversation if a park cache exists
                 parked_done = true;
+                const double restore_t0 = now_s();
                 if (backend.unpark_shared_prefix(rq.slot, n, *pb.st)) {
                     reuse = n;
                     rq.cached_prefix = pb.prefix;
@@ -1136,8 +1161,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     rq.prompt_ckpt_prefix.clear();                 // global K/V after the block boundary is overwritten by this branch
                     rq.ckpt_pics.clear();
                     pb.used = now_s();
-                    std::fprintf(stderr, "[ink-serve] slot %d: shared prefix block of %d tokens restored (%zu blocks, %.0f of %.0f MiB)\n", rq.slot, n,
-                                 prefix_pool.size(), prefix_pool_bytes / 1048576.0, prefix_pool_budget / 1048576.0);
+                    std::fprintf(stderr, "[ink-serve] slot %d: shared prefix block of %d tokens restored (%.1f ms; %zu blocks, %.0f of %.0f MiB)\n", rq.slot, n,
+                                 (now_s() - restore_t0) * 1000.0, prefix_pool.size(), prefix_pool_bytes / 1048576.0, prefix_pool_budget / 1048576.0);
                 } else {
                     backend.reset_slot(rq.slot);                   // the K/V may be half written: read from the start
                     rq.cached_prefix.clear();
@@ -1937,10 +1962,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                                     std::equal(pb.prefix.begin(), pb.prefix.end(), rq.prompt_ids.begin())) { pb.used = now_s(); have = true; break; }
                             }
                             if (!have) {
+                                const double park_t0 = now_s();
                                 auto st = backend.park_shared_prefix(rq.slot, rq.pin);
                                 if (st) {
                                     std::vector<int32_t> prefix(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
-                                    (void)prefix_pool_put(std::move(prefix), std::move(st));
+                                    const size_t block_bytes = st->bytes();
+                                    if (prefix_pool_put(std::move(prefix), std::move(st)))
+                                        std::fprintf(stderr, "[ink-serve] slot %d: shared prefix block of %d tokens kept (%.0f MiB, %.1f ms; %zu blocks, %.0f of %.0f MiB)\n",
+                                                     rq.slot, rq.pin, block_bytes / 1048576.0, (now_s() - park_t0) * 1000.0, prefix_pool.size(),
+                                                     prefix_pool_bytes / 1048576.0, prefix_pool_budget / 1048576.0);
                                 }
                             }
                         }

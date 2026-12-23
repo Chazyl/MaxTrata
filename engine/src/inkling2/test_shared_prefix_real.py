@@ -130,7 +130,13 @@ def main():
             return 1
 
         rss0 = e.rss_kib()
-        if not args.skip_base:
+        # With the cross-slot pool on, a block serves requests the base checks expect to read cold (a branch that
+        # overwrote a slot's checkpoint, a BCO reset): they are the pool working, not a regression. The pool's own
+        # section below runs instead; without --prefix-cache-mib the base section runs as before.
+        pool_on = int(e.info.get("prefix_cache_mib", "0")) > 0
+        if pool_on and not args.skip_base:
+            print("SKIP base section: --prefix-cache-mib is on (the pool serves requests these checks expect to read cold; the pool checks below still run)", flush=True)
+        if not args.skip_base and not pool_on:
             # 1. First conversation, shared-prefix branch, repeated branches and cold equality.
             tA, rA = e.request(A)
             check("A first reuse=0", rA == 0, rA)

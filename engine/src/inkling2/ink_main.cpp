@@ -15,6 +15,7 @@
 
 #include "ink_backend.h"
 #include "ink_batch.h"
+#include "ink_cpu_probe.hpp"
 #include "ink_manifest.h"
 #include "ink_serve.h"
 #include "ink_tail_kl.h"
@@ -31,8 +32,13 @@ using namespace ink2;
 #define INKLING_VERSION "0.1.83"
 #endif
 
-static int cmd_export_tokenizer(const std::string& file, const std::string& dir) {
-    InkModelFile mf;
+// --prefix-cache-mib / STRATA_INK_PREFIX_CACHE_MIB: MiB, or "auto" (kPrefixCacheAuto: sized from free host RAM at serve start).
+static int64_t prefix_cache_mib_value(const std::string& v) {
+    if (v == "auto") return kPrefixCacheAuto;
+    return std::max<long long>(0, std::atoll(v.c_str())) * 1048576LL;
+}
+
+static int cmd_export_tokenizer(const std::string& file, const std::string& dir) {    InkModelFile mf;
     std::string err;
     if (!mf.open(file, err, /*keep_tokenizer=*/true)) {
         fprintf(stderr, "open: %s\n", err.c_str());
@@ -1184,8 +1190,8 @@ int main(int argc, char** argv) {
             cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(next().c_str())) * 1048576LL;
             slot_cache_given = true;
         } else if (a == "--prefix-cache-mib") {
-            // opt-in: host RAM for the cross-slot shared-prefix block pool (with --serve; 0 = off, the default)
-            cfg.prefix_cache_bytes = std::max<long long>(0, std::atoll(next().c_str())) * 1048576LL;
+            // opt-in: host RAM for the cross-slot shared-prefix block pool (with --serve; 0 = off, the default; auto = sized from free RAM)
+            cfg.prefix_cache_bytes = prefix_cache_mib_value(next());
             prefix_cache_given = true;
         } else if (a == "--conversation-cache-dir") {
             // 0.2.25 item 1 (opt-in, with --serve): conversations are also written to files in this folder and read back after a restart (CUDA; default cap 8 GB)
@@ -1311,7 +1317,7 @@ int main(int argc, char** argv) {
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
-                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--cpu-prefill auto|on|off] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off] [--slot-cache-mib N] [--prefix-cache-mib N]\n",
+                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--cpu-prefill auto|on|off] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off] [--slot-cache-mib N] [--prefix-cache-mib N|auto]\n",
                    INKLING_VERSION);
             return 0;
         } else {
@@ -1386,9 +1392,9 @@ int main(int argc, char** argv) {
     if (!slot_cache_given) {
         if (const char* e = std::getenv("STRATA_INK_SLOT_CACHE_MIB"); e && *e) cfg.slot_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
     }
-    // --prefix-cache-mib wins over STRATA_INK_PREFIX_CACHE_MIB (cross-slot shared-prefix block pool; 0 / unset = off)
+    // --prefix-cache-mib wins over STRATA_INK_PREFIX_CACHE_MIB (cross-slot shared-prefix block pool; 0 / unset = off, auto = from free RAM)
     if (!prefix_cache_given) {
-        if (const char* e = std::getenv("STRATA_INK_PREFIX_CACHE_MIB"); e && *e) cfg.prefix_cache_bytes = std::max<long long>(0, std::atoll(e)) * 1048576LL;
+        if (const char* e = std::getenv("STRATA_INK_PREFIX_CACHE_MIB"); e && *e) cfg.prefix_cache_bytes = prefix_cache_mib_value(e);
     }
 
     if (mode_serve) {
@@ -1530,6 +1536,20 @@ int main(int argc, char** argv) {
     }
 
     if (mode_serve) {
+        if (cfg.prefix_cache_bytes == kPrefixCacheAuto) {
+            int64_t cap = kPrefixCacheAutoCap;
+            if (const char* e = std::getenv("STRATA_INK_PREFIX_CACHE_MAX_MIB"); e && *e) cap = std::max<long long>(0, std::atoll(e)) * 1048576LL;
+            uint64_t ram_total = 0, ram_avail = 0;
+            ink_host_ram_bytes(ram_total, ram_avail);
+            cfg.prefix_cache_bytes = ink_prefix_cache_resolve(kPrefixCacheAuto, ram_avail, cfg.bopts.parallel, cap);
+            if (cfg.prefix_cache_bytes > 0)
+                std::fprintf(stderr, "[ink-serve] --prefix-cache-mib auto: %lld MiB (host RAM available %llu MiB, cap %lld MiB, %d slots)\n",
+                             static_cast<long long>(cfg.prefix_cache_bytes / 1048576), static_cast<unsigned long long>(ram_avail / 1048576),
+                             static_cast<long long>(cap / 1048576), cfg.bopts.parallel);
+            else
+                std::fprintf(stderr, "[ink-serve] --prefix-cache-mib auto: off (host RAM available %llu MiB leaves no room after the reserve)\n",
+                             static_cast<unsigned long long>(ram_avail / 1048576));
+        }
         const int rc = run_serve_loop(cfg, mf, *backend);
         // QUIT: free the backend here, as the old end of main did, then leave without exit()'s own teardown (leave_after_quit, ink_serve.h)
         backend.reset();

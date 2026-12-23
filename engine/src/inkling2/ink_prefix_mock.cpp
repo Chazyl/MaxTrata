@@ -9,11 +9,19 @@ namespace {
 void require(bool ok) { if (!ok) std::abort(); }
 class MockBackend final : public ink2::InkBackend {
     struct Checkpoint { std::vector<int64_t> prefix; uint64_t recurrent = 0; };
-    std::vector<int64_t> global[2];   // a token id, or for a picture row 1<<40 | a hash of its embedding row (so a restore after a DIFFERENT picture is caught)
+    std::vector<std::vector<int64_t>> global;   // a token id, or for a picture row 1<<40 | a hash of its embedding row (so a restore after a DIFFERENT picture is caught)
     int hidden = 8;
-    uint64_t recurrent[2] = {};
-    int position[2] = {};
-    Checkpoint prompt[2], shared[2];
+    std::vector<uint64_t> recurrent;
+    std::vector<int> position;
+    std::vector<Checkpoint> prompt, shared;
+    void ensure_slot(int s) {
+        if (s < 0 || s < static_cast<int>(global.size())) return;
+        global.resize(static_cast<size_t>(s) + 1);
+        recurrent.resize(static_cast<size_t>(s) + 1);
+        position.resize(static_cast<size_t>(s) + 1);
+        prompt.resize(static_cast<size_t>(s) + 1);
+        shared.resize(static_cast<size_t>(s) + 1);
+    }
     bool save(int s, int n, Checkpoint& ck) {
         require(position[s] == n);
         if (std::getenv("INK_TEST_NO_CHECKPOINT")) return false;
@@ -58,7 +66,7 @@ public:
     bool init(const ink2::InkModelFile& m, const ink2::BackendOpts&, std::string&) override { hidden = m.m.c.hidden; return true; }
     bool alloc_slot(int s, int, ink2::KvDtype, std::string&) override { reset_slot(s); return true; }
     void free_slot(int s) override { reset_slot(s); }
-    void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; }
+    void reset_slot(int s) override { ensure_slot(s); global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; }
     void snapshot_slot(int) override {}
     void rollback_slot(int, int) override { std::abort(); }
     bool selfcheck(std::string&) override { return true; }
@@ -186,6 +194,7 @@ int main() {
     model.m.c.eot_token_id = 63;
     ink2::ServeConfig cfg;
     cfg.bopts.parallel = 2;
+    if (const char* t = std::getenv("INK_TEST_PARALLEL")) cfg.bopts.parallel = std::max(1, std::min(ink2::kMaxParallelSlots, std::atoi(t)));   // --parallel
     cfg.bopts.chunk = 64;
     cfg.bopts.max_ctx = 32768;
     cfg.draft_mode = "off";
@@ -198,8 +207,14 @@ int main() {
     }
     if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_MIB")) cfg.slot_cache_bytes = std::atoll(t) * 1048576LL;   // --slot-cache-mib
     if (const char* t = std::getenv("INK_TEST_SLOT_CACHE_BYTES")) cfg.slot_cache_bytes = std::atoll(t);   // the same in bytes (a budget the toy states fill)
-    if (const char* t = std::getenv("INK_TEST_PREFIX_CACHE_MIB")) cfg.prefix_cache_bytes = std::atoll(t) * 1048576LL;   // --prefix-cache-mib
+    if (const char* t = std::getenv("INK_TEST_PREFIX_CACHE_MIB")) cfg.prefix_cache_bytes = std::string(t) == "auto" ? ink2::kPrefixCacheAuto : std::atoll(t) * 1048576LL;   // --prefix-cache-mib
     if (const char* t = std::getenv("INK_TEST_PREFIX_CACHE_BYTES")) cfg.prefix_cache_bytes = std::atoll(t);
+    if (cfg.prefix_cache_bytes == ink2::kPrefixCacheAuto) {   // --prefix-cache-mib auto, with the RAM the test says is free
+        const char* av = std::getenv("INK_TEST_AVAIL_RAM_BYTES");
+        const char* cp = std::getenv("INK_TEST_PREFIX_CACHE_MAX_MIB");
+        cfg.prefix_cache_bytes = ink2::ink_prefix_cache_resolve(ink2::kPrefixCacheAuto, av ? std::strtoull(av, nullptr, 10) : 0,
+                                                          cfg.bopts.parallel, cp ? std::atoll(cp) * 1048576LL : ink2::kPrefixCacheAutoCap);
+    }
     cfg.park_min_tokens = 8;            // the test prompts are 24 tokens long
     if (const char* d = std::getenv("INK_TEST_CONV_DIR")) {   // --conversation-cache-dir
         cfg.conv_cache_dir = d;

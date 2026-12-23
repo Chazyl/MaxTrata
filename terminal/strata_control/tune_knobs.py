@@ -123,7 +123,7 @@ ARMS: tuple[Arm, ...] = (
         {"--layer-split": "off"}, families=("inkling-2-mini",), backends=("cuda",),
         classes=("M",), needs=("maxwell", "multi_gpu")),
     Arm("ink_hotswap", "Learn the hottest experts after the first prompt chunk", "placement", {},
-        {"STRATA_INK_HOTSWAP": "1"}, families=("inkling-2-mini",), backends=("cuda",), classes=("M",),
+        {"STRATA_INK_HOTSWAP": "auto"}, families=("inkling-2-mini",), backends=("cuda",), classes=("M",),
         needs=("maxwell_ep3", "ctx_ge_16k"), metric="prompt"),
     # --- thorough only: measured as no effect (spec 4.2-4.4), tried last ------------------------------------------------------
     Arm("pin_by_need", "Pin memory only when needed", "exact", {}, {"STRATA_PIN_BY_NEED": "1"},

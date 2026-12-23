@@ -1,6 +1,7 @@
 """Real native-protocol scheduler regressions; mock backend checks KV integrity on restore."""
 import json
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -328,6 +329,57 @@ class PrefixPool(unittest.TestCase):
         t, reuse = e.request(B, pin=20, slot=1, gen=1)
         self.assertEqual(reuse, 20)
         self.assertEqual(t[0], self.cold_first(B))
+
+    def auto_mib(self, avail, cap=None, slots=None):
+        env = {"INK_TEST_PREFIX_CACHE_MIB": "auto", "INK_TEST_AVAIL_RAM_BYTES": str(avail)}
+        if cap is not None:
+            env["INK_TEST_PREFIX_CACHE_MAX_MIB"] = str(cap)
+        if slots is not None:
+            env["INK_TEST_PARALLEL"] = str(slots)
+        e = Engine(extra_env=env)
+        try:
+            return int(e.info.get("prefix_cache_mib", "0"))
+        finally:
+            e.close()
+
+    def test_auto_sizes_the_pool_from_free_ram(self):
+        gib = 1 << 30
+        # (available RAM, slots, cap MiB, the pool MiB): 256 MiB + 64 MiB per slot, bounded by the cap and by what is free
+        # after a reserve of the larger of 4 GiB and a quarter of it; under 128 MiB of room the pool is off.
+        self.assertEqual(self.auto_mib(10 * gib), 384)
+        self.assertEqual(self.auto_mib(10 * gib, slots=8), 768)
+        self.assertEqual(self.auto_mib(10 * gib, cap=128), 128)
+        self.assertEqual(self.auto_mib(4 * gib + (300 << 20)), 300)
+        self.assertEqual(self.auto_mib(4 * gib), 0)
+        self.assertEqual(self.auto_mib(3 * gib), 0)
+        self.assertEqual(self.auto_mib(0), 0)
+
+    def test_an_auto_pool_still_reuses_a_block_across_slots(self):
+        e = Engine(extra_env={"INK_TEST_PREFIX_CACHE_MIB": "auto", "INK_TEST_AVAIL_RAM_BYTES": str(10 << 30)})
+        self.addCleanup(e.close)
+        self.assertEqual(e.request(A, pin=20, slot=0, gen=0)[1], 0)
+        t, reuse = e.request(B, pin=20, slot=1, gen=1)
+        self.assertEqual(reuse, 20)
+        self.assertEqual(t[0], self.cold_first(B))
+
+    @staticmethod
+    def mock_cold_first(ids):
+        """The mock's first greedy token from a cold read: its recurrence folded over the whole prompt."""
+        r = 0
+        for v in ids:
+            r = (r * 131 + v) & ((1 << 64) - 1)
+        return 1 + r % 62
+
+    def test_random_branches_across_slots_match_the_cold_recurrence(self):
+        e = self.engine()
+        rnd = random.Random(7)
+        heads = [list(range(1, 21)), list(range(100, 120)), PREFIX + [30]]
+        for _ in range(24):
+            head = rnd.choice(heads)
+            pin = rnd.choice([None, 8, 12, 20])
+            ids = head + [rnd.randrange(40, 60) for _ in range(4)]
+            tokens, reuse = e.request(ids, pin=pin, slot=rnd.randrange(2), gen=1)
+            self.assertEqual(tokens[:1], [self.mock_cold_first(ids)], (ids, pin, reuse))
 
 
 class TailLevel(unittest.TestCase):

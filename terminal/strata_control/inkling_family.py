@@ -49,6 +49,10 @@ DRAFT_ADAPT = True
 #: (`--conversation-cache-dir DIR --conversation-cache-gb N`). On by default with this cap in GB; the run config key "conversation_cache_gb" changes the cap, 0 turns it off. One constant to flip.
 CONVERSATION_CACHE_DEFAULT_ON = True
 CONVERSATION_CACHE_GB = 8
+#: The cross-slot prefix pool in host RAM (`--prefix-cache-mib`): "auto" lets the engine size it from the RAM free at start
+#: (a bounded pool, at most 1024 MiB, and nothing when there is no headroom), so a server that sees pinned shared prefixes
+#: is useful without tuning. The run config key "prefix_cache_mib" sets a number instead, 0 turns it off. CUDA only.
+PREFIX_CACHE_DEFAULT = "auto"
 
 
 def default_drafting(backend: str | None = None) -> str:

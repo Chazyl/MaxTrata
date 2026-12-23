@@ -238,6 +238,10 @@ class ConditionsAndArms(unittest.TestCase):
         arm = next(a for a in tune_knobs.ARMS if a.id == "ink_ep_parallel")
         self.assertEqual(arm.set_args, {"--layer-split": "off"})
 
+    def test_hotswap_arm_asks_for_auto(self):
+        arm = next(a for a in tune_knobs.ARMS if a.id == "ink_hotswap")
+        self.assertEqual(arm.env, {"STRATA_INK_HOTSWAP": "auto"})
+
     def test_answer_classes_bounds_and_never_list(self):
         self.assertEqual(tune_knobs.answer_class({"--layer-split": "off"}, {}, {}), ("placement", ["--layer-split"]))
         self.assertEqual(tune_knobs.answer_class({"--ep-split": "0.28"}, {}, {}), ("placement", ["--ep-split"]))
