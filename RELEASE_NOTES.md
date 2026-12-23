@@ -1,7 +1,13 @@
-# MaxTrata 0.2.1
+# MaxTrata 0.2.2
 
-MaxTrata 0.2.1 is a focused follow-up to 0.2.0: automatic hotswap and
-prefix-cache gating, faster host-spill prefill, and batched decode diagnostics.
+MaxTrata 0.2.2 is the 0.2.1 follow-up with the settings-card help fix. It
+includes automatic hotswap and prefix-cache gating, faster host-spill prefill,
+and batched decode diagnostics.
+
+## Fixed
+
+- Shortened the `prefix_cache_mib` settings help text to fit the 140-character
+  card limit; the Minimal serving runtime test now passes.
 
 ## Highlights
 
@@ -29,8 +35,8 @@ prefix-cache gating, faster host-spill prefill, and batched decode diagnostics.
 
 ## Platforms and downloads
 
-- **Linux x86-64:** `MaxTrata-0.2.1-linux-x86_64-sm52.tar.gz`
-- **Windows x86-64:** `MaxTrata-0.2.1-windows-x86_64-sm52.zip`
+- **Linux x86-64:** `MaxTrata-0.2.2-linux-x86_64-sm52.tar.gz`
+- **Windows x86-64:** `MaxTrata-0.2.2-windows-x86_64-sm52.zip`
 - Matching `.sha256` files are published beside each archive.
 
 Supported model today remains **Inkling 2 Mini (`SQ-10` `.strata` pack

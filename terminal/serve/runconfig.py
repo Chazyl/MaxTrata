@@ -31,7 +31,7 @@ EDITABLE = [
     ("effort_position", ("enum", ["start", "end"]),
      "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)"),
     ("slot_cache_mib", "int>=0", "Inkling-2-Mini: MiB of RAM that keep a conversation the engine would overwrite (a title, a summary) and put it back; 0 or empty: off"),
-    ("prefix_cache_mib", "int>=0", "Inkling-2-Mini (CUDA): MiB of RAM for the cross-slot prefix pool (a pinned shared prefix is kept once and reused by every slot); empty: auto from free RAM (up to 1024), 0: off"),
+    ("prefix_cache_mib", "int>=0", "Inkling-2-Mini (CUDA): MiB of RAM for a pinned shared prefix reused by every slot; empty: auto from free RAM (up to 1024), 0: off"),
     ("conversation_cache_gb", "num>=0", "Inkling-2-Mini (CUDA): GB of disk that keep conversations across a slot overwrite or an engine restart (default 8; 0: off)"),
     ("aliases", "names", "Other model names the server lists and answers to (comma-separated)"),
     ("idle_unload_s", "num>=0", "Unload the model after this many seconds without requests (0 or empty: never)"),

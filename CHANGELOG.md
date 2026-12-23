@@ -3,6 +3,13 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## [0.2.2] - 2026-12-23
+
+### Fixed
+
+- Shortened the `prefix_cache_mib` settings help text to fit the settings card
+  (140-character limit); fixes the failing Minimal serving runtime test.
+
 ## [0.2.1] - 2026-12-23
 
 ### Added
