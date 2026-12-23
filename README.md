@@ -217,7 +217,7 @@ tuning scenarios:
 - `ink_q8row_f32`: enable `STRATA_INK_Q8ROW_F32=1`
 - `ink_head_screen`: enable `STRATA_INK_HEAD_SCREEN=1`
 - `ink_ep_parallel`: multi-GPU expert parallel with engine auto-placement
-- `ink_hotswap`: hot-expert swaps for long prefill on 3 Maxwell GPUs (`STRATA_INK_HOTSWAP=auto` turns them on at 16K+ context)
+- `ink_hotswap`: hot-expert swaps for long prefill on 3 Maxwell GPUs (`STRATA_INK_HOTSWAP=auto` turns them on at 16K+ context or with 4+ serve slots)
 
 Inspect them with `strata tune --help` (or `strata tune auto`). Hardware-specific
 hotswap and expected-work placement remain opt-in; explicit user flags win.

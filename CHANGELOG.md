@@ -26,6 +26,13 @@ latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ### Changed
 
+- **Hotswap on multi-slot serve:** `auto` now also turns on below 16K when the
+  server is configured with 4 or more slots: 512-token prompts, GEN 32,
+  aggregate tokens/wall, hotswap off -> auto: 16K 4 slots 8.37 -> 8.99 and
+  8 slots 6.89 -> 7.90, 8K 8 slots 6.90 -> 7.92, 4K 8 slots 6.42 -> 7.29;
+  2 slots stay neutral. The swap-budget default is 512: the 256 cap bound at
+  8 slots and 512 measured +1.9% there, neutral at 2 slots, GEN 16 and
+  single-slot.
 - **Hotswap `auto` mode:** `STRATA_INK_HOTSWAP=auto` turns the ep3 hotswap on only
   on the Maxwell 3-GPU all-VRAM plan with a configured context of 16K or more
   (the `strata tune` gate); `=1` still forces it. The tune scenario

@@ -142,7 +142,7 @@ export STRATA_INK_HEAD_SCREEN=1     # screened head path
 | `STRATA_INK_DSPARK_ROWS=4` | 4 on Maxwell | Keep 4; 8 is slower |
 | `STRATA_INK_PROMPT_LOOKUP` | on | Leave on for repeated/suffix prompts; set `0` to disable |
 | `STRATA_INK_LOOKUP_MAXDRAFT` | 15 | Leave default for lookup matches |
-| `STRATA_INK_HOTSWAP=1` or `auto` | off (opt-in) | Long 3-GPU prefill; +prefill, small decode effect. `auto` = only on the 3-GPU all-VRAM plan at 16K+ context |
+| `STRATA_INK_HOTSWAP=1` or `auto` | off (opt-in) | Long 3-GPU prefill; +prefill, small decode effect. `auto` = only on the 3-GPU all-VRAM plan at 16K+ context or with 4+ serve slots |
 | `STRATA_INK_EP_PLACE=1` | off (opt-in) | Expected-work expert placement; faster prefill but changes cross-lane summation/token stream |
 | `--prefix-cache-mib N|auto` | 0 in the engine (the Terminal passes `auto`) | Cross-slot shared-prefix pool in host RAM (CUDA, no layer split); 256-token block ~52-54 MiB. `auto` sizes it from free RAM (at most 1024 MiB, off without headroom) |
 | `STRATA_INK_ASYNC_PROMPT_CKPT=1` | off (opt-in) | Single-pass prompt checkpoint capture; removes the `prompt_len-1` split |
@@ -163,7 +163,7 @@ this hardware.
 - **Avoid slow mixed pairs for latency** unless capacity requires them. P2P is
   used when the pair passes the probe; M5000↔M2000 on the tested rig falls back
   to pinned-host transport. `--gpu-probe` shows the matrix.
-- **Long prompts:** on 3 Maxwell GPUs with a long context, try
+- **Long prompts or multi-slot serve:** on 3 Maxwell GPUs with a long context or 4+ serve slots, try
   `STRATA_INK_HOTSWAP=auto` (or `=1`; opt-in, 3-GPU all-VRAM path). If token output changes
   compared with a strict baseline, that is expected from placement/summation
   order; do not use opt-in placement when bit-identical cross-run output is

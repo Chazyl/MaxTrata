@@ -1478,7 +1478,14 @@ __global__ void __launch_bounds__(ROWS * 8) k_ink_flash_gqa_pf_tile(
     __shared__ __align__(16) uint2 sm_k[BK][2][8][2];
     __shared__ __align__(16) uint2 sm_v[BK][2][8][2];
     __shared__ __align__(16) float4 sm_s[WARPS][4][BK];
-    __shared__ __align__(16) float4 sm_b[WARPS][4][BK];
+    // More than 32 rows: the bias and the scores are warp-private and never live at the same
+    // time (the bias is read in the QK loop, the scores are written after it), so the bias
+    // shares the score space and the extra warps cost no shared memory.
+    __shared__ __align__(16) float4 sm_b[(ROWS > 32) ? 1 : WARPS][4][BK];
+    auto bias_at = [&](int kl) -> float4& {
+        if constexpr (ROWS > 32) return sm_s[warp][grp][kl];
+        else return sm_b[warp][grp][kl];
+    };
 
     const int units[4] = {sub, sub + 8, sub + 16, sub + 24};
     float4 qv[3][4];
@@ -1587,7 +1594,7 @@ __global__ void __launch_bounds__(ROWS * 8) k_ink_flash_gqa_pf_tile(
                             b2 = rtr[2 * (kInkRelExtent + 1) + dist];
                         }
                     }
-                    sm_b[warp][grp][kl] = make_float4(b0, b1, b2, validf);
+                    bias_at(kl) = make_float4(b0, b1, b2, validf);
                 }
             }
         }
@@ -1660,7 +1667,7 @@ __global__ void __launch_bounds__(ROWS * 8) k_ink_flash_gqa_pf_tile(
                     const float p3 = ink_pf_dot4(qv[r][3], kq[3]);
                     dot[r] = ink_pf_warp_sum_qtr(__fadd_rn(__fadd_rn(p0, p1), __fadd_rn(p2, p3)));
                 }
-                const float4 b4 = sm_b[warp][grp][kl];
+                const float4 b4 = bias_at(kl);
                 const bool valid = b4.w > 0.5f;
                 float sct[3];
                 sct[0] = valid ? __fmaf_rn(dot[0], scale, b4.x) : -1e30f;
@@ -1779,12 +1786,12 @@ inline void ink_launch_flash_gqa_pf_tile(
     cudaStream_t st, const float* q, const float* rel_table, const float* sinks, const float* gate_attn,
     const InkKvVisitDesc& kv, int slot0, const int32_t* q_pos, float* out, int M) {
     const dim3 gr16((M + 15) / 16, kInkKVHeads);
-    const dim3 gr32((M + 31) / 32, kInkKVHeads);
+    const dim3 gr48((M + 47) / 48, kInkKVHeads);
     const bool swa = kv.is_swa;
-    const bool host = !swa && kv.host_cap > 0;   // a host K/V tail pays per row tile: share the tile across 32 rows
+    const bool host = !swa && kv.host_cap > 0;   // a host K/V tail pays per row tile: share the tile across 48 rows (the most that keeps the baseline registers)
 #define INK_PFTILE_CASE(FMT_)                                                                                       \
     if (swa)        k_ink_flash_gqa_pf_tile<FMT_, true, 16><<<gr16, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M); \
-    else if (host)  k_ink_flash_gqa_pf_tile<FMT_, false, 32><<<gr32, 256, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M); \
+    else if (host)  k_ink_flash_gqa_pf_tile<FMT_, false, 48><<<gr48, 384, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M); \
     else            k_ink_flash_gqa_pf_tile<FMT_, false, 16><<<gr16, 128, 0, st>>>(q, rel_table, sinks, gate_attn, kv, slot0, q_pos, out, M);
     switch (kv.kv_fmt) {
         case 0: INK_PFTILE_CASE(0) break;

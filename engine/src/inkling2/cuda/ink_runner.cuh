@@ -2443,7 +2443,13 @@ struct InkCudaModel {
                 const size_t per_pos = (size_t)std::max(1, n_glob) * (size_t)std::max(1, max_slots) *
                                            ink_kv_bytes_per_visit_pos(kv_dtype) +
                                        (man.has_dspark ? (size_t)4096u : 0u);
-                const size_t kv_max = (size_t)max_ctx * per_pos;
+                // One slot keeps the whole context's K/V on the main card (32K decode collapses
+                // to ~18 tok/s on all-host K/V). Many slots already start with their window
+                // (init_glob per slot) in the backend's reserve, and grow lazily on demand through
+                // ensure_global_kv_cap, which spills the tail to host memory when VRAM is short:
+                // reserving max_ctx per slot here kept 4+ GiB of an 8 GiB main card from the
+                // experts (--parallel 8 --ctx 16384 placed zero experts there and 399 on host).
+                const size_t kv_max = (max_slots == 1) ? (size_t)max_ctx * per_pos : 0u;
                 size_t screen_b = 0;
                 if (build_screen) {
                     const auto& ui = man.get("model.llm.unembed.weight");
@@ -3943,7 +3949,7 @@ struct InkCudaRunner {
     long long hotswap_next_trigger = 0;
     int hotswap_rounds = 0;
     int hotswap_max_rounds = 1;
-    int hotswap_max_swaps = 256;
+    int hotswap_max_swaps = 512;    // the cap binds at 8 slots: 336 swaps measured +1.9% aggregate over the old 256, neutral at 2 slots and single-slot
     int hotswap_min_tokens = 512;   // one full prefill chunk: a swap after a single short chunk was measured a net loss
     double hotswap_peer_cost = 3.5;
     bool hotswap_log = false;
@@ -5398,9 +5404,11 @@ struct InkCudaRunner {
         const size_t hs_keys = (size_t)m.man.c.n_phys * (size_t)kInkExperts;
         // auto: on only where the hardware plan and the configured context make the swap pay off (Maxwell
         // ep3 all-VRAM at 16K+, the same gate `strata tune` uses); =1 stays a plain opt-in with no gate.
+        // Multi-slot serve (4+) also pays below 16K: the per-slot K/V reserve shrinks the main card's
+        // expert share, and 512-token prompts measure +6.7% (4 slots) and +12.2% (8) at 8K, +11.4% (8) at 4K.
         const int hs_ctx = kv_req_ctx > 0 ? kv_req_ctx : max_ctx;
 #if defined(STRATA_INK_MAXWELL)
-        const bool hs_auto_ok = !hs_auto || hs_ctx >= 16384;
+        const bool hs_auto_ok = !hs_auto || hs_ctx >= 16384 || max_slots >= 4;
 #else
         const bool hs_auto_ok = !hs_auto;
 #endif
@@ -5413,7 +5421,7 @@ struct InkCudaRunner {
         if (hs_requested && !hotswap_on) {
             if (hs_auto && !hs_auto_ok) {
 #if defined(STRATA_INK_MAXWELL)
-                std::fprintf(stderr, "[HotSwap] auto: off (ctx %d < 16384)\n", hs_ctx);
+                std::fprintf(stderr, "[HotSwap] auto: off (ctx %d < 16384, %d slot(s))\n", hs_ctx, max_slots);
 #else
                 std::fprintf(stderr, "[HotSwap] auto: off (not a Maxwell build)\n");
 #endif
@@ -5422,7 +5430,7 @@ struct InkCudaRunner {
                              (int)m.ep2_active, m.n_peers, m.n_host_experts, (int)m.ls_active, (int)m.hotswap_meta_ready);
             }
         } else if (hotswap_on && hs_auto) {
-            std::fprintf(stderr, "[HotSwap] auto: on (ep3 all-VRAM, ctx %d)\n", hs_ctx);
+            std::fprintf(stderr, "[HotSwap] auto: on (ep3 all-VRAM, ctx %d, %d slot(s))\n", hs_ctx, max_slots);
         }
         if (hotswap_on) {
             hotswap_done = false;
