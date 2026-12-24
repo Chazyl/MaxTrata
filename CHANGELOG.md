@@ -3,6 +3,33 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## [0.2.3] - 2026-12-24
+
+### Added
+
+- **Multi-slot hotswap auto:** `STRATA_INK_HOTSWAP=auto` now also enables on
+  the Maxwell 3-GPU all-VRAM plan when the server is configured with 4 or more
+  slots, below the 16K single-slot gate. The default swap budget is now 512
+  (256 bound at 8 slots; 512 measured +1.9% there, neutral at 2 slots, GEN 16
+  and single-slot). Measured hotswap off -> auto, aggregate tokens/wall:
+  16K 4 slots 8.37 -> 8.99, 16K 8 slots 6.89 -> 7.90, 8K 8 slots
+  6.90 -> 7.92, 4K 8 slots 6.42 -> 7.29; 2 slots stay neutral.
+- **Async prompt-checkpoint parity harness:** added measurements and checks
+  across 65/256/512/513/1024/1025/1540-token prompts, two repetitions and
+  multi-slot isolation; documented shape-dependent checkpoint behavior and
+  corrected the prefix-pool block accounting.
+
+### Changed
+
+- **Multi-slot main-card K/V reserve:** ep3 still reserves the full configured
+  context for a single slot, but multi-slot loads now reserve only the initial
+  mapped window and grow on demand; this stops the 4+ GiB main-card reserve at
+  8 slots and 16K from pushing experts to host memory.
+- **48-row host K/V prefill tile:** when prefill reads a mapped-host K/V tail,
+  one KV tile is shared across 48 query rows instead of 32. Measured prefill
+  7848 tokens 173.3 -> 179.6 ppts and 16380 at 32K context 146.2 -> 156.5 ppts;
+  greedy tokens stayed identical, with all-VRAM/decode neutral.
+
 ## [0.2.2] - 2026-12-23
 
 ### Fixed
@@ -26,13 +53,6 @@ latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ### Changed
 
-- **Hotswap on multi-slot serve:** `auto` now also turns on below 16K when the
-  server is configured with 4 or more slots: 512-token prompts, GEN 32,
-  aggregate tokens/wall, hotswap off -> auto: 16K 4 slots 8.37 -> 8.99 and
-  8 slots 6.89 -> 7.90, 8K 8 slots 6.90 -> 7.92, 4K 8 slots 6.42 -> 7.29;
-  2 slots stay neutral. The swap-budget default is 512: the 256 cap bound at
-  8 slots and 512 measured +1.9% there, neutral at 2 slots, GEN 16 and
-  single-slot.
 - **Hotswap `auto` mode:** `STRATA_INK_HOTSWAP=auto` turns the ep3 hotswap on only
   on the Maxwell 3-GPU all-VRAM plan with a configured context of 16K or more
   (the `strata tune` gate); `=1` still forces it. The tune scenario

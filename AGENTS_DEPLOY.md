@@ -45,7 +45,7 @@ A `v*` tag publishes the Linux and Windows sm_52 archives with SHA-256
 checksums on the GitHub release page:
 
 ```sh
-VERSION=0.2.2
+VERSION=0.2.3
 BASE="https://github.com/Chazyl/MaxTrata/releases/download/v${VERSION}"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52.tar.gz"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52.tar.gz.sha256"
@@ -57,7 +57,7 @@ ENGINE="./MaxTrata-${VERSION}-linux-x86_64-sm52/bin/strata-inkling"
 Windows (`PowerShell`):
 
 ```powershell
-$VERSION = "0.2.2"
+$VERSION = "0.2.3"
 $BASE = "https://github.com/Chazyl/MaxTrata/releases/download/v$VERSION"
 Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52.zip" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52.zip"
 Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52.zip.sha256" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52.zip.sha256"
@@ -109,7 +109,7 @@ export STRATA_INK_Q8ROW_F32=1       # fast Q8ROW dense decode (+~15%)
 export STRATA_INK_HEAD_SCREEN=1     # screened head path
 
 # 3 GPUs (best measured: 1x M5000 + 2x M2000)
-./MaxTrata-0.2.2-linux-x86_64-sm52/bin/strata-inkling --serve \
+./MaxTrata-0.2.3-linux-x86_64-sm52/bin/strata-inkling --serve \
   --native "$MODEL" --gpus 0,1,2 --ep-split 0.28 \
   --ctx 4096 --kv fp16 --draft on
 ```
@@ -181,7 +181,7 @@ this hardware.
 ## 6. Minimal smoke checks for an agent
 
 ```sh
-ENGINE=./MaxTrata-0.2.2-linux-x86_64-sm52/bin/strata-inkling
+ENGINE=./MaxTrata-0.2.3-linux-x86_64-sm52/bin/strata-inkling
 "$ENGINE" --version
 "$ENGINE" --gpu-probe
 # Start the server, wait for READY on stdout, then stop after a request:
