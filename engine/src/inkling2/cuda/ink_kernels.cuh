@@ -1721,17 +1721,7 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_q8row_m1(
     for (int k16 = lg; k16 < n16; k16 += 16) {
         const uint4 wv = w16[k16];
         const uint4 xv = *reinterpret_cast<const uint4*>(s_xq + k16 * 4);
-        if (F32DOT) {
-            const float s = dot4_i8_f32(wv.x, xv.x) + dot4_i8_f32(wv.y, xv.y)
-                          + dot4_i8_f32(wv.z, xv.z) + dot4_i8_f32(wv.w, xv.w);
-            acc = fmaf(s, s_xs[k16 >> 2], acc);
-        } else {
-            int32_t s = dp4a_i8(wv.x, xv.x, 0);
-            s = dp4a_i8(wv.y, xv.y, s);
-            s = dp4a_i8(wv.z, xv.z, s);
-            s = dp4a_i8(wv.w, xv.w, s);
-            acc = fmaf((float)s, s_xs[k16 >> 2], acc);
-        }
+        acc = fmaf(ink_dot16_i8<F32DOT>(wv, xv), s_xs[k16 >> 2], acc);
     }
 #pragma unroll
     for (int o = 8; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
@@ -1794,17 +1784,7 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_q8row_preq_m1(
         const int g = k16 >> 2;
         const int sub4 = (k16 & 3) * 16;
         const uint4 xv = *reinterpret_cast<const uint4*>(s_xq[g].qs + sub4);
-        if (F32DOT) {
-            const float s = dot4_i8_f32(wv.x, xv.x) + dot4_i8_f32(wv.y, xv.y)
-                          + dot4_i8_f32(wv.z, xv.z) + dot4_i8_f32(wv.w, xv.w);
-            acc = fmaf(s, s_xq[g].d, acc);
-        } else {
-            int32_t s = dp4a_i8(wv.x, xv.x, 0);
-            s = dp4a_i8(wv.y, xv.y, s);
-            s = dp4a_i8(wv.z, xv.z, s);
-            s = dp4a_i8(wv.w, xv.w, s);
-            acc = fmaf((float)s, s_xq[g].d, acc);
-        }
+        acc = fmaf(ink_dot16_i8<F32DOT>(wv, xv), s_xq[g].d, acc);
     }
 #pragma unroll
     for (int o = 8; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
@@ -1853,8 +1833,9 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_q8row_preq(
                 if (nk16 < n16) wnext = wt[nk16];
                 const int g = k16 >> 2;
                 const int sub4 = (k16 & 3) * 16;
+                constexpr bool use_f32_dot = F32DOT && !ink_has_dp4a();
                 float4 wf0, wf1, wf2, wf3;
-                if (F32DOT) {
+                if constexpr (use_f32_dot) {
                     wf0 = ink_s8x4(wv.x); wf1 = ink_s8x4(wv.y);
                     wf2 = ink_s8x4(wv.z); wf3 = ink_s8x4(wv.w);
                 }
@@ -1863,7 +1844,7 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_q8row_preq(
                     if (MAX_M == 2 || m < M) {
                         const uint4 xv = *reinterpret_cast<const uint4*>(s_xq[m][g].qs + sub4);
                         float s;
-                        if (F32DOT) {
+                        if constexpr (use_f32_dot) {
                             const float4 xf0 = ink_s8x4(xv.x), xf1 = ink_s8x4(xv.y);
                             const float4 xf2 = ink_s8x4(xv.z), xf3 = ink_s8x4(xv.w);
                             s = dot4_f32(wf0, xf0) + dot4_f32(wf1, xf1)
@@ -1948,8 +1929,9 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_q8row(
                 const uint4 wv = wt[k16];
                 const int g = k16 >> 2;
                 const int b4 = k16 * 4;
+                constexpr bool use_f32_dot = F32DOT && !ink_has_dp4a();
                 float4 wf0, wf1, wf2, wf3;
-                if (F32DOT) {
+                if constexpr (use_f32_dot) {
                     wf0 = ink_s8x4(wv.x); wf1 = ink_s8x4(wv.y);
                     wf2 = ink_s8x4(wv.z); wf3 = ink_s8x4(wv.w);
                 }
@@ -1958,7 +1940,7 @@ __global__ void __launch_bounds__(128) k_ink_gemv_multi_q8row(
                     if (m < M) {
                         const uint4 xv = *reinterpret_cast<const uint4*>(s_xq[m] + b4);
                         float s;
-                        if (F32DOT) {
+                        if constexpr (use_f32_dot) {
                             const float4 xf0 = ink_s8x4(xv.x), xf1 = ink_s8x4(xv.y);
                             const float4 xf2 = ink_s8x4(xv.z), xf3 = ink_s8x4(xv.w);
                             s = dot4_f32(wf0, xf0) + dot4_f32(wf1, xf1)
@@ -3055,17 +3037,7 @@ __global__ void __launch_bounds__(128) k_ink_gemv_mixed_qkv_m1(
         const int g = k16 >> 2;
         const int sub4 = (k16 & 3) * 16;
         const uint4 xv = *reinterpret_cast<const uint4*>(s_xq[g].qs + sub4);
-        if (F32DOT) {
-            const float s = dot4_i8_f32(wv.x, xv.x) + dot4_i8_f32(wv.y, xv.y)
-                          + dot4_i8_f32(wv.z, xv.z) + dot4_i8_f32(wv.w, xv.w);
-            acc = fmaf(s, s_xq[g].d, acc);
-        } else {
-            int32_t s = dp4a_i8(wv.x, xv.x, 0);
-            s = dp4a_i8(wv.y, xv.y, s);
-            s = dp4a_i8(wv.z, xv.z, s);
-            s = dp4a_i8(wv.w, xv.w, s);
-            acc = fmaf((float)s, s_xq[g].d, acc);
-        }
+        acc = fmaf(ink_dot16_i8<F32DOT>(wv, xv), s_xq[g].d, acc);
     }
 #pragma unroll
     for (int o = 8; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);

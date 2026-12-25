@@ -25,12 +25,14 @@ static bool requested_now() {
 }
 
 int main() {
-    // --- compute capability matrix: only 5.2 is accepted ---
+    // --- compute capability matrix: 5.2 and 6.1 are accepted ---
     ink_maxwell_clear_env();
     assert(ink_maxwell_cc_ok(5, 2));
+    assert(ink_maxwell_cc_ok(6, 1));
     assert(!ink_maxwell_cc_ok(5, 0));
     assert(!ink_maxwell_cc_ok(5, 3));
     assert(!ink_maxwell_cc_ok(6, 0));
+    assert(!ink_maxwell_cc_ok(6, 2));
     assert(!ink_maxwell_cc_ok(7, 0));
     assert(!ink_maxwell_cc_ok(8, 0));
     assert(!ink_maxwell_cc_ok(8, 9));

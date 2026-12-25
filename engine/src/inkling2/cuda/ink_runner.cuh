@@ -1877,8 +1877,10 @@ struct InkCudaModel {
         stage_trunk_attn_fp16[0] = (sm_cc >= 70 && sm_cc < 80);
 
         // Choose Multi-GPU mode. On Maxwell the choice is made from the probed hardware descriptors:
-        // expert-parallel across all selected GPUs when every card is the same supported CC and the
-        // experts, dense weights and K/V fit their combined VRAM; otherwise pipeline layer-split.
+        // expert-parallel across all selected GPUs when every card is a supported EP arch (sm_52 and
+        // sm_61 share one dual-arch kernel source) and experts/dense/K/V fit combined VRAM; otherwise
+        // pipeline layer-split. Mixed sm_52+sm_61 therefore runs EP with per-GPU weights and a
+        // per-pair P2P probe (pinned-host transport when direct P2P is unavailable).
         // Explicit --layer-split / --ep-split still wins (and keeps the legacy 2-3 GPU placement).
         if (gpus.size() >= 2) {
             const bool force_ls_flag = (layer_split_spec == "off" || layer_split_spec == "none" || layer_split_spec == "ep2");
@@ -2425,42 +2427,7 @@ struct InkCudaModel {
             const long long hm = std::atoll(hh);
             if (hm >= 1024) res0 = (size_t)hm << 20;
         }
-        // ep3 cost-weighted placement: keep the primary card's whole configured global KV (and the
-        // unembed screen allocated after placement) in VRAM, so a large --ctx does not fall back to
-        // all-host KV (which collapses 32K decode to ~18 tok/s). If the main card cannot also hold
-        // its time-balanced expert share, the weighted placer gives the remainder to the peers.
-        if (ep2_active && n_peers >= 2 && !ssd_experts && max_ctx > 0) {
-            bool ep3_split_override = false;
-            if (const char* e = std::getenv("STRATA_INK_EP3_SPLIT")) {
-                char* ep_end = nullptr;
-                const double v = std::strtod(e, &ep_end);
-                ep3_split_override = (ep_end && ep_end != e);
-            }
-            if (!ep3_split_override) {
-                int n_glob = 0;
-                for (int v = 0; v < kInkVisits; ++v)
-                    if (!man.c.is_swa[ink_visit_phys(v)]) ++n_glob;
-                const size_t per_pos = (size_t)std::max(1, n_glob) * (size_t)std::max(1, max_slots) *
-                                           ink_kv_bytes_per_visit_pos(kv_dtype) +
-                                       (man.has_dspark ? (size_t)4096u : 0u);
-                // One slot keeps the whole context's K/V on the main card (32K decode collapses
-                // to ~18 tok/s on all-host K/V). Many slots already start with their window
-                // (init_glob per slot) in the backend's reserve, and grow lazily on demand through
-                // ensure_global_kv_cap, which spills the tail to host memory when VRAM is short:
-                // reserving max_ctx per slot here kept 4+ GiB of an 8 GiB main card from the
-                // experts (--parallel 8 --ctx 16384 placed zero experts there and 399 on host).
-                const size_t kv_max = (max_slots == 1) ? (size_t)max_ctx * per_pos : 0u;
-                size_t screen_b = 0;
-                if (build_screen) {
-                    const auto& ui = man.get("model.llm.unembed.weight");
-                    if ((ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K) && vf0 > (512ull << 20))
-                        screen_b = (size_t)man.c.vocab_unpadded * ((size_t)kInkHidden + 8u);
-                }
-                res0 += kv_max + screen_b;
-            }
-        }
 #endif
-        const size_t bud0 = (vf0 > res0) ? (vf0 - res0) : 0;
         size_t vf_peer[kMaxPeers] = {}, vt_peer[kMaxPeers] = {}, bud_peer[kMaxPeers] = {};
         if (ep2_active) {
             for (int p = 0; p < n_peers; ++p) {
@@ -2482,6 +2449,52 @@ struct InkCudaModel {
             }
             INK_CK(cudaSetDevice(primary_gpu));
         }
+#if defined(STRATA_INK_MAXWELL)
+        // ep placement: keep active global KV (the unembed screen is allocated after placement) in
+        // the primary card's VRAM instead of falling back to mapped host memory. On three cards this
+        // reserves the whole configured context as before. On two cards it reserves a 4K-token
+        // window (the auto split then keeps about 5K positions on the card) and only when the peer
+        // cards can still hold every expert; otherwise the existing water-fill / layer-split plan
+        // stays unchanged.
+        if (ep2_active && !ssd_experts && max_ctx > 0) {
+            bool ep3_split_override = false;
+            if (n_peers >= 2) {
+                if (const char* e = std::getenv("STRATA_INK_EP3_SPLIT")) {
+                    char* ep_end = nullptr;
+                    const double v = std::strtod(e, &ep_end);
+                    ep3_split_override = (ep_end && ep_end != e);
+                }
+            }
+            if (!ep3_split_override) {
+                int n_glob = 0;
+                for (int v = 0; v < kInkVisits; ++v)
+                    if (!man.c.is_swa[ink_visit_phys(v)]) ++n_glob;
+                const size_t per_pos = (size_t)std::max(1, n_glob) * (size_t)std::max(1, max_slots) *
+                                           ink_kv_bytes_per_visit_pos(kv_dtype) +
+                                       (man.has_dspark ? (size_t)4096u : 0u);
+                const int kv_ctx = (n_peers >= 2) ? max_ctx : std::min(max_ctx, 4096);
+                const size_t kv_max = (max_slots == 1) ? (size_t)kv_ctx * per_pos : 0u;
+                size_t screen_b = 0;
+                if (build_screen) {
+                    const auto& ui = man.get("model.llm.unembed.weight");
+                    if ((ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K) && vf0 > (512ull << 20))
+                        screen_b = (size_t)man.c.vocab_unpadded * ((size_t)kInkHidden + 8u);
+                }
+                bool apply = true;
+                if (n_peers == 1) {
+                    const size_t add = kv_max + screen_b;
+                    const size_t cap0_new = (vf0 > res0 + add) ? (vf0 - res0 - add) : 0u;
+                    size_t peer_caps = 0;
+                    for (int p = 0; p < n_peers; ++p) peer_caps += bud_peer[p];
+                    size_t need = 0;
+                    for (size_t b : eff_bytes) need += b;
+                    apply = (cap0_new + peer_caps >= need + (64ull << 20));
+                }
+                if (apply) res0 += kv_max + screen_b;
+            }
+        }
+#endif
+        const size_t bud0 = (vf0 > res0) ? (vf0 - res0) : 0;
         const size_t vf1 = vf_peer[0], vt1 = vt_peer[0];
         const size_t vf2 = vf_peer[1], vt2 = vt_peer[1];
         size_t bud1 = bud_peer[0], bud2 = bud_peer[1];
@@ -6534,8 +6547,10 @@ struct InkCudaRunner {
 #endif
         }
         if (ti.fmt == FMT_Q8ROW) {
+#if !defined(STRATA_INK_MAXWELL)
             const bool sm120_i8 = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm && cur_cc >= 120 && (M % 4 == 0);
             if (M > 16 && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) return XC_I8;
+#endif
             const size_t cap = m.all_sf4_vram
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
@@ -6635,7 +6650,7 @@ struct InkCudaRunner {
                 }
                 return false;
             }
-            if (cur_cc == 52 && m.q8row_f32 && M == 1 && (K % 64) == 0 && K <= kInkQDim) {
+            if (ink_cc_lacks_hw_dp4a(cur_cc) && m.q8row_f32 && M == 1 && (K % 64) == 0 && K <= kInkQDim) {
                 const int nblk = K / 64;
                 if (cur_moe_ws && (size_t)nblk <= (size_t)cur_moe_ws->cap_M * (kInkHidden / 64)) {
                     k_ink_quant_q8_1<<<(nblk + 7) / 8, 256, 0, st>>>(X, cur_moe_ws->xq_sk, M, K);
@@ -6654,7 +6669,7 @@ struct InkCudaRunner {
                     return Nsink > 0;
                 }
             }
-            const bool maxwell_preq = cur_cc == 52 && m.q8row_f32 && M >= 2;
+            const bool maxwell_preq = ink_cc_lacks_hw_dp4a(cur_cc) && m.q8row_f32 && M >= 2;
             if ((K % 64) == 0 && K <= kInkQDim && ((cur_cc == 61 || cur_cc >= 75) || maxwell_preq)) {
                 if (M == 1) {
                     k_ink_gemv_multi_q8row_m1<<<grid, 128, 0, st>>>(mp, X, K);
@@ -6721,7 +6736,7 @@ struct InkCudaRunner {
                               float* d_q, float* d_r, float* d_gate, float* d_k_raw, float* d_v_raw,
                               bool exact_fp32_x, float* d_sinks, bool& sink_fused) {
         sink_fused = false;
-        if (exact_fp32_x || !m.q8row_f32 || m.sm_cc != 52) return false;
+        if (exact_fp32_x || !m.q8row_f32 || !ink_cc_lacks_hw_dp4a(m.sm_cc)) return false;
         const std::string names[5] = {
             p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight",
             p + ".attn.wk_dv.weight", p + ".attn.wv_dv.weight"
@@ -6925,7 +6940,7 @@ struct InkCudaRunner {
             if (M <= 16) {
                 InkMultiProj mp{};
                 mp.W[0] = W; mp.Y[0] = Y; mp.N[0] = N; mp.cumN[0] = 0; mp.cumN[1] = N; mp.count = 1;
-                if (cur_cc == 52 && m.q8row_f32 && M == 1 && (K % 64) == 0 && K <= kInkQDim) {
+                if (ink_cc_lacks_hw_dp4a(cur_cc) && m.q8row_f32 && M == 1 && (K % 64) == 0 && K <= kInkQDim) {
                     const int nblk = K / 64;
                     const size_t xq_cap = cur_moe_ws ? (size_t)(m.all_sf4_vram ? 64u : (size_t)cur_moe_ws->cap_M) * (kInkHidden / 64) : 0u;
                     if (cur_moe_ws && (size_t)nblk <= xq_cap) {
@@ -6947,7 +6962,7 @@ struct InkCudaRunner {
                         return;
                     }
                 }
-                const bool maxwell_preq = cur_cc == 52 && m.q8row_f32 && M >= 2;
+                const bool maxwell_preq = ink_cc_lacks_hw_dp4a(cur_cc) && m.q8row_f32 && M >= 2;
                 if ((K % 64) == 0 && K <= (m.all_sf4_vram ? kInkDsparkInter : kInkQDim) && ((cur_cc == 61 || cur_cc >= 75) || maxwell_preq)) {
                     const int grid = (N + 7) / 8;
                     if (M == 1 && K <= kInkQDim) {
@@ -7028,7 +7043,7 @@ struct InkCudaRunner {
             }
         } else {
             const bool sk_fmt = (ti.fmt == FMT_S5_K || ti.fmt == FMT_S6_K || ti.fmt == FMT_S8_K);
-            if (cur_cc == 52 && m.q8row_f32 && M >= 1 && M <= 8 && (K & 255) == 0 && sk_fmt) {
+            if (ink_cc_lacks_hw_dp4a(cur_cc) && m.q8row_f32 && M >= 1 && M <= 8 && (K & 255) == 0 && sk_fmt) {
                 const int grid = (N + 15) / 16;
                 if (ti.fmt == FMT_S5_K) {
                     if (M == 1)      k_ink_gemv_multi_sk<FMT_S5_K, 1><<<grid, 256, 0, st>>>(W, X, Y, M, N, K);

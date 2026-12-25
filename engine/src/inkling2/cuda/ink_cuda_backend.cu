@@ -340,10 +340,10 @@ static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_
 }
 
 #if defined(STRATA_INK_MAXWELL)
-// Maxwell startup device policy (host-only predicates in strata/core/ink_maxwell_policy.hpp): reject any
-// request for the RTX 50 fast mode, force the old path, then require compute capability 5.2 before the
-// cached configuration is read or a model is allocated. Defined only in the Maxwell build.
-static bool ink_cuda_maxwell_startup_policy(int gpu_id, std::string& err) {
+// Maxwell/Pascal startup device policy (host-only predicates in strata/core/ink_maxwell_policy.hpp): reject any
+// request for the RTX 50 fast mode, force the old path, then require compute capability 5.2 or 6.1 on every
+// selected device before the cached configuration is read or a model is allocated. Defined only in this build.
+static bool ink_cuda_maxwell_startup_policy(const BackendOpts& opts, std::string& err) {
     const strata::core::InkMaxwellEnv env = strata::core::ink_maxwell_env_from_process();
     const struct { const char* name; const char* value; } vars[] = {
         {"STRATA_INK_SM120", env.sm120},
@@ -361,27 +361,32 @@ static bool ink_cuda_maxwell_startup_policy(int gpu_id, std::string& err) {
         }
     }
     strata::core::ink_maxwell_force_off();
-    cudaError_t ce = cudaSetDevice(gpu_id);
-    if (ce != cudaSuccess) {
-        err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce);
-        return false;
+    std::vector<int> gpus = opts.gpu_ids;
+    if (gpus.empty() || gpus[0] != opts.gpu_index) gpus.insert(gpus.begin(), opts.gpu_index);
+    for (int gpu_id : gpus) {
+        cudaError_t ce = cudaSetDevice(gpu_id);
+        if (ce != cudaSuccess) {
+            err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        cudaDeviceProp prop{};
+        ce = cudaGetDeviceProperties(&prop, gpu_id);
+        if (ce != cudaSuccess) {
+            err = std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (!strata::core::ink_maxwell_cc_ok(prop.major, prop.minor)) {
+            char buf[192];
+            std::snprintf(buf, sizeof(buf),
+                          "Maxwell/Pascal build requires compute capability 5.2 or 6.1; GPU%d is sm_%d%d",
+                          gpu_id, prop.major, prop.minor);
+            err = buf;
+            return false;
+        }
+        std::fprintf(stderr, "[InkCUDA] Maxwell device policy: GPU%d sm_%d%d, sm120_tc=%d, STRATA_INK_SM120=0\n",
+                     gpu_id, prop.major, prop.minor, (int)strata::ink::sm120::available());
     }
-    cudaDeviceProp prop{};
-    ce = cudaGetDeviceProperties(&prop, gpu_id);
-    if (ce != cudaSuccess) {
-        err = std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    if (!strata::core::ink_maxwell_cc_ok(prop.major, prop.minor)) {
-        char buf[192];
-        std::snprintf(buf, sizeof(buf),
-                      "Maxwell build requires compute capability 5.2; this device is sm_%d%d",
-                      prop.major, prop.minor);
-        err = buf;
-        return false;
-    }
-    std::fprintf(stderr, "[InkCUDA] Maxwell device policy: sm_%d%d, sm120_tc=%d, STRATA_INK_SM120=0\n",
-                 prop.major, prop.minor, (int)strata::ink::sm120::available());
+    cudaSetDevice(gpus[0]);
     return true;
 }
 #endif  // defined(STRATA_INK_MAXWELL)
@@ -573,7 +578,7 @@ public:
     // No-model device policy probe (--device-check): the same startup policy init runs, without loading a model.
 #if defined(STRATA_INK_MAXWELL)
     bool device_policy_check(const BackendOpts& opts, std::string& err) override {
-        return ink_cuda_maxwell_startup_policy(opts.gpu_index, err);
+        return ink_cuda_maxwell_startup_policy(opts, err);
     }
 #else
     bool device_policy_check(const BackendOpts& opts, std::string& err) override {
@@ -629,7 +634,7 @@ public:
             return false;
         }
 #if defined(STRATA_INK_MAXWELL)
-        if (!ink_cuda_maxwell_startup_policy(gpu_id_, err)) return false;
+        if (!ink_cuda_maxwell_startup_policy(opts, err)) return false;
 #endif
 #if !defined(STRATA_INK_MAXWELL)
         // A positive expert budget skips COMPACT in the native single-GPU loader, including its refusal checks.

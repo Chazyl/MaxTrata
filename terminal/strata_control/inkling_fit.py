@@ -811,7 +811,7 @@ def ssd_mode_flags(build: str, vram_gib: float | None, ram_gib: float, unified: 
     }
 
 
-MAXWELL_ARCHS = (50, 52)
+MAXWELL_ARCHS = (50, 52, 61)   # Maxwell 5.x and Pascal sm_61 (the dual-arch fork's EP family)
 
 
 def gpu_arch_number(gpu: dict | None) -> int | None:
@@ -860,9 +860,10 @@ def plan_cpu_prefill(cpu: dict | None, residency: dict | None, *, mode: str = "a
 
 
 def multi_gpu_flags(gpus: list[dict], *, windows: bool = False) -> list[str]:
-    """Automatic multi-GPU flags for 1..4 discrete CUDA GPUs: same-CC EP-capable cards let the engine
-    select expert-parallel across all selected GPUs (hardware-aware weights/placement) or fall back to
-    layer-split when VRAM does not fit; other/mixed cards keep --layer-split auto (#6592, #6631)."""
+    """Automatic multi-GPU flags for 1..4 discrete CUDA GPUs: EP-capable cards (sm_52 and/or sm_61,
+    shared dual-arch kernel source) let the engine select expert-parallel across all selected GPUs
+    (hardware-aware weights/placement) or fall back to layer-split when VRAM does not fit;
+    unsupported or mixed-unsupported cards keep --layer-split auto (#6592, #6631)."""
     n = min(4, len(gpus or []))
     if n < 2:
         return []

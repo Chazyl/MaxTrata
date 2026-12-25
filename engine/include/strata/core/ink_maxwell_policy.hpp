@@ -1,7 +1,7 @@
-// engine/include/strata/core/ink_maxwell_policy.hpp - host-only startup policy for the Maxwell (sm_52) build
+// engine/include/strata/core/ink_maxwell_policy.hpp - host-only startup policy for the Maxwell/Pascal (sm_52 + sm_61) build
 // MIT License - Copyright (c) 2026 Strata contributors
 //
-// Pure predicates, no CUDA: the Maxwell backend uses these to require compute capability 5.2 and to
+// Pure predicates, no CUDA: the Maxwell backend uses these to require compute capability 5.2 or 6.1 and to
 // reject any request for the RTX 50 fast mode before configuration or model allocation. The six names
 // are the fast-mode master aliases and their _EXACT variants; a value that begins with '0' (or is empty)
 // is the old path. Kept free of CUDA includes so a plain host compiler can unit-test it.
@@ -11,9 +11,9 @@
 
 namespace strata::core {
 
-// Exact gate: the Maxwell build runs only on compute capability 5.2.
+// Exact gate: the dual-arch build runs on compute capability 5.2 (Maxwell) and 6.1 (Pascal).
 inline bool ink_maxwell_cc_ok(int major, int minor) {
-    return major == 5 && minor == 2;
+    return (major == 5 && minor == 2) || (major == 6 && minor == 1);
 }
 
 struct InkMaxwellEnv {

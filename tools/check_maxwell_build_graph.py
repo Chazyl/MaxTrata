@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail-closed build-graph checks for the opt-in Maxwell (sm_52) Inkling build.
+"""Fail-closed build-graph checks for the opt-in Maxwell/Pascal (sm_52 + sm_61) Inkling build.
 
 Standard library only.  Every check runs inside the Z440 container through
 tools/z440_evidence.py remote-exec; this file never touches a local build.
@@ -12,9 +12,10 @@ Usage:
   check_maxwell_build_graph.py --probe-header ink_runner.cuh --mode maxwell ...
   check_maxwell_build_graph.py --self-test
 
-Maxwell mode proves the configured graph is Maxwell-only: cache values are
-52-real, the SM120/EP/vision targets are absent, and every Inkling CUDA
-compile command carries -DSTRATA_INK_MAXWELL=1 with real-only sm_52 code.
+Maxwell mode proves the configured graph is restricted to real-only sm_52 and
+optionally sm_61: cache values are 52-real or 52-real;61-real, the SM120/EP/
+vision targets are absent, and every Inkling CUDA compile command carries
+-DSTRATA_INK_MAXWELL=1 with real-only sm_52/sm_61 code including sm_52.
 Upstream mode proves the fork's default (OFF) build matches a pristine base.
 """
 import argparse
@@ -35,6 +36,9 @@ FORBIDDEN_TARGETS = (
 REQUIRED_TARGET = "strata-inkling"
 
 # Headers that must never be reachable from the Maxwell translation units.
+# The Maxwell/Pascal path enables the in-pack DSpark drafter (ink_dspark.cuh and
+# its kernel/DFlash2 helpers), so those are allowed; the SM120/5090/vision
+# paths stay excluded.
 FORBIDDEN_HEADERS = (
     "ink_attn_tc.cuh",
     "ink_rtx5060ti_opt.cuh",
@@ -44,10 +48,6 @@ FORBIDDEN_HEADERS = (
     "ink_rtx5090_bspec_kernels.cuh",
     "ink_rtx5090_bspec.cuh",
     "ink_pdl_kernels.cuh",
-    "ink_dspark.cuh",
-    "ink_dflash2.cuh",
-    "ink_dflash2_kernels.cuh",
-    "ink_dflash2_path.cuh",
     "ink_5090_draft_policy.cuh",
     "ink_vision_cuda.cuh",
 )
@@ -67,8 +67,10 @@ EXCLUDED_SYMBOL_FILES = ("ink_sm120_cfg.cuh", "ink_moe_fp4_sm120.cuh")
 
 GENCODE_FLAGS = ("-gencode", "--generate-code")
 ARCH_FLAGS = ("-arch", "--gpu-architecture")
-ACCEPTED_GENCODE = "arch=compute_52,code=sm_52"
-ACCEPTED_ARCH = "sm_52"
+ACCEPTED_GENCODES = ("arch=compute_52,code=sm_52", "arch=compute_61,code=sm_61")
+REQUIRED_GENCODE = "arch=compute_52,code=sm_52"
+ACCEPTED_ARCHS = ("sm_52", "sm_61")
+ACCEPTED_CACHE_ARCHS = ("52-real", "52-real;61-real")
 
 MARKER_RE = re.compile(r'^\s*#\s*(?:line\s+)?(\d+)\s+"([^"]*)"')
 
@@ -106,14 +108,22 @@ def check_cache_maxwell(cache):
     errors = []
     for key, value in (
         ("STRATA_INK_MAXWELL", ("BOOL", "ON")),
-        ("CMAKE_CUDA_ARCHITECTURES", ("STRING", "52-real")),
-        ("STRATA_INK_CUDA_ARCHS", ("STRING", "52-real")),
         ("STRATA_ENABLE_CUDA", ("BOOL", "ON")),
     ):
         actual = cache.get(key)
         if actual != value:
             errors.append("FAIL CMakeCache.txt: %s:%s=%s required, got %s"
                           % (key, value[0], value[1], _fmt_cache(actual)))
+    arch = None
+    for key in ("CMAKE_CUDA_ARCHITECTURES", "STRATA_INK_CUDA_ARCHS"):
+        actual = cache.get(key)
+        if actual is None or actual[0] != "STRING" or actual[1] not in ACCEPTED_CACHE_ARCHS:
+            errors.append("FAIL CMakeCache.txt: %s must be one of %s, got %s"
+                          % (key, ", ".join(ACCEPTED_CACHE_ARCHS), _fmt_cache(actual)))
+        elif arch is None:
+            arch = actual[1]
+        elif actual[1] != arch:
+            errors.append("FAIL CMakeCache.txt: CUDA arch controls disagree: %s" % _fmt_cache(actual))
     return errors
 
 
@@ -269,15 +279,17 @@ def check_commands(entries):
         if not gencodes:
             errors.append("FAIL %s: no --generate-code value" % path)
         normalized = {normalize_gencode(value) for value in gencodes}
-        if normalized - {ACCEPTED_GENCODE}:
+        if normalized - set(ACCEPTED_GENCODES):
             errors.append("FAIL %s: non-Maxwell --generate-code value(s): %s"
-                          % (path, ", ".join(sorted(normalized - {ACCEPTED_GENCODE}))))
+                          % (path, ", ".join(sorted(normalized - set(ACCEPTED_GENCODES)))))
+        if REQUIRED_GENCODE not in normalized:
+            errors.append("FAIL %s: missing required sm_52 --generate-code value" % path)
         for value in gencodes:
             code = normalize_gencode(value).split("code=", 1)[-1]
-            if "compute_52" in code:
+            if "compute_52" in code or "compute_61" in code:
                 errors.append("FAIL %s: virtual PTX code requested: %s" % (path, value))
         for value in _flag_values(argv, ARCH_FLAGS):
-            if normalize_arch(value) != ACCEPTED_ARCH:
+            if normalize_arch(value) not in ACCEPTED_ARCHS:
                 errors.append("FAIL %s: non-Maxwell -arch value: %s" % (path, value))
     return errors
 
@@ -503,7 +515,7 @@ def check_policy_order(text):
     """The Maxwell startup policy call must run before cached configuration and model allocation."""
     errors = []
     cleaned = _strip_text(text)
-    call = cleaned.find("ink_cuda_maxwell_startup_policy(gpu_id_")
+    call = cleaned.find("ink_cuda_maxwell_startup_policy(")
     if call < 0:
         return ["FAIL policy-order: ink_cuda_maxwell_startup_policy(gpu_id_) call not found"]
     first_sm120 = cleaned.find("plan_in.sm120")
@@ -654,14 +666,20 @@ def _selftest():
 
     good_cache = {
         "STRATA_INK_MAXWELL": ("BOOL", "ON"),
-        "CMAKE_CUDA_ARCHITECTURES": ("STRING", "52-real"),
-        "STRATA_INK_CUDA_ARCHS": ("STRING", "52-real"),
+        "CMAKE_CUDA_ARCHITECTURES": ("STRING", "52-real;61-real"),
+        "STRATA_INK_CUDA_ARCHS": ("STRING", "52-real;61-real"),
         "STRATA_ENABLE_CUDA": ("BOOL", "ON"),
     }
-    expect(check_cache_maxwell(good_cache) == [], "valid Maxwell cache rejected")
+    expect(check_cache_maxwell(good_cache) == [], "valid dual-arch Maxwell cache rejected")
+    single_cache = dict(good_cache, CMAKE_CUDA_ARCHITECTURES=("STRING", "52-real"),
+                        STRATA_INK_CUDA_ARCHS=("STRING", "52-real"))
+    expect(check_cache_maxwell(single_cache) == [], "valid sm_52-only Maxwell cache rejected")
     bad_cache = dict(good_cache)
     bad_cache["CMAKE_CUDA_ARCHITECTURES"] = ("STRING", "52")
     expect(has_error(check_cache_maxwell(bad_cache), "CMAKE_CUDA_ARCHITECTURES"), "52 cache not rejected")
+    bad_cache = dict(good_cache)
+    bad_cache["STRATA_INK_CUDA_ARCHS"] = ("STRING", "52-real")
+    expect(has_error(check_cache_maxwell(bad_cache), "disagree"), "arch disagreement not rejected")
 
     good_targets = "strata-inkling: phony\nlibstrata_inkling_cuda.a: phony\n"
     expect(check_targets_text(good_targets) == [], "valid target graph rejected")
@@ -674,31 +692,39 @@ def _selftest():
     expect(has_error(check_targets_text("libstrata_inkling_cuda.a: phony\n"),
                      "required target missing"), "missing strata-inkling not rejected")
 
-    def command(source, gencode="--generate-code=arch=compute_52,code=[sm_52]",
+    def command(source, gencode="--generate-code=arch=compute_52,code=[sm_52] --generate-code=arch=compute_61,code=[sm_61]",
                 define=True, arch=None):
         args = ["/usr/local/cuda-12.8/bin/nvcc", "-std=c++20"]
         if define:
             args.append("-DSTRATA_INK_MAXWELL=1")
         if gencode:
-            args.append(gencode)
+            args.extend(gencode.split() if isinstance(gencode, str) else gencode)
         if arch:
             args.append(arch)
         args += ["-c", source, "-o", "/tmp/obj.o"]
         return {"directory": "/tmp/build", "file": source, "arguments": args}
 
     backend = "/work/strata/engine/src/inkling2/cuda/ink_cuda_backend.cu"
-    expect(check_commands([command(backend)]) == [], "valid Maxwell command rejected")
+    expect(check_commands([command(backend)]) == [], "valid dual-arch Maxwell command rejected")
+    expect(check_commands([command(backend, gencode="--generate-code=arch=compute_52,code=[sm_52]")]) == [],
+           "valid sm_52-only Maxwell command rejected")
     expect(has_error(check_commands([command(backend, define=False)]), "missing -DSTRATA_INK_MAXWELL=1"),
            "missing define not rejected")
     expect(check_commands([command(backend, gencode="-gencode=arch=compute_52,code=sm_52")]) == [],
            "unbracketed gencode rejected")
     expect(has_error(check_commands([command(backend, gencode="-gencode=arch=compute_52,code=[compute_52]")]),
                      "virtual PTX"), "virtual PTX not rejected")
+    expect(has_error(check_commands([command(backend, gencode="-gencode=arch=compute_61,code=[compute_61] "
+                                               "--generate-code=arch=compute_52,code=[sm_52]")]),
+                     "virtual PTX"), "sm_61 virtual PTX not rejected")
+    expect(has_error(check_commands([command(backend, gencode="-gencode=arch=compute_61,code=[sm_61]")]),
+                     "missing required sm_52"), "sm_61-only command not rejected")
     expect(has_error(check_commands([command(backend, gencode="-gencode=arch=compute_75,code=[sm_75]")]),
                      "non-Maxwell"), "sm_75 gencode not rejected")
     expect(has_error(check_commands([command(backend, arch="-arch=compute_52")]),
                      "non-Maxwell -arch"), "compute_52 -arch not rejected")
     expect(check_commands([command(backend, arch="-arch=sm_52")]) == [], "sm_52 -arch rejected")
+    expect(check_commands([command(backend, arch="-arch=sm_61")]) == [], "sm_61 -arch rejected")
     conflict = command(backend)
     conflict["arguments"].append("-gencode=arch=compute_75,code=[sm_75]")
     expect(has_error(check_commands([conflict]), "non-Maxwell --generate-code"),
@@ -710,6 +736,8 @@ def _selftest():
     text = ('# 1 "/work/strata/engine/src/inkling2/cuda/ink_attn_tc.cuh"\n'
             'int x;\n')
     expect(has_error(scan_preprocessed(text), "forbidden header"), "forbidden header not rejected")
+    text = '# 1 "/work/strata/engine/src/inkling2/cuda/ink_dspark.cuh"\nint dspark_ok;\n'
+    expect(scan_preprocessed(text) == [], "Maxwell DSpark header rejected")
     text = '# 1 "/work/strata/engine/src/inkling2/cuda/ink_runner.cuh"\nconst char* s = "rtx5090::x";\n'
     expect(scan_preprocessed(text, ["rtx5090::"]) == [], "string literal false positive")
     text = '# 1 "/work/strata/engine/src/inkling2/cuda/ink_runner.cuh"\nrtx5090::Rtx5090Fp8Engine e;\n'
@@ -753,13 +781,13 @@ def _selftest():
 
     # --policy-order: the policy call runs before cached config and model allocation; report present
     policy_ok = (
-        'static bool ink_cuda_maxwell_startup_policy(int gpu_id, std::string& err) {\n'
+        'static bool ink_cuda_maxwell_startup_policy(const BackendOpts& opts, std::string& err) {\n'
         '  auto env = strata::core::ink_maxwell_env_from_process();\n'
         '  int tc = (int)strata::ink::sm120::available();\n'
         '  return true;\n'
         '}\n'
         'bool init() {\n'
-        '  if (!ink_cuda_maxwell_startup_policy(gpu_id_, err)) return false;\n'
+        '  if (!ink_cuda_maxwell_startup_policy(opts, err)) return false;\n'
         '  plan_in.sm120 = &strata::ink::sm120_cfg(gpu_id_);\n'
         '  model_.load_from_model_file();\n'
         '}\n'
@@ -769,7 +797,7 @@ def _selftest():
         'bool init() {\n'
         '  model_.load_from_model_file();\n'
         '  plan_in.sm120 = &x;\n'
-        '  if (!ink_cuda_maxwell_startup_policy(gpu_id_, err)) return false;\n'
+        '  if (!ink_cuda_maxwell_startup_policy(opts, err)) return false;\n'
         '}\n'
         'auto env = strata::core::ink_maxwell_env_from_process();\n'
         'int tc = (int)strata::ink::sm120::available();\n'

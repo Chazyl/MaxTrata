@@ -346,7 +346,8 @@ def cpu_prefill_plan_for_cfg(cfg: dict, residency: dict | None = None, *, mode: 
 
 
 def _maxwell_gpu_selection(cfg: dict) -> bool:
-    """True when the selected CUDA cards choose expert-parallel (all same EP-capable CC, 2..4 cards).
+    """True when the selected CUDA cards choose expert-parallel (2..4 cards, all on an EP-capable CC;
+    sm_52 + sm_61 may be mixed because they share one dual-arch kernel source).
     Kept for callers/tests; the actual choice comes from `_gpu_plan_for_cfg`."""
     plan = _gpu_plan_for_cfg(cfg)
     return bool(plan and plan.get("mode") == "ep")
@@ -354,7 +355,9 @@ def _maxwell_gpu_selection(cfg: dict) -> bool:
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """Build start args for `strata-inkling`, preserving `--parallel 1..64`, `--max-context`, `--vision`,
-    Main-first `--gpus` + Maxwell `--ep-split`/otherwise `--layer-split`, and `--draft dflash2|off`."""
+    Main-first `--gpus` + Maxwell `--ep-split`/otherwise `--layer-split`, and `--draft dflash2|off`.
+    The engine planner chooses expert-parallel by default for any supported mix (including sm_52+sm_61);
+    an explicit `--layer-split` in args/user_args forces layer-split."""
     from strata_control import inkling_family, user_args
     args = list(cfg["args"])
     mine = user_args.capture(cfg)

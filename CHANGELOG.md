@@ -3,6 +3,36 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## [0.2.4] - 2026-12-24
+
+### Added
+
+- **Pascal `sm_61` and dual-arch packages:** the Maxwell release workflow now
+  builds Linux and Windows packages with
+  `-DCMAKE_CUDA_ARCHITECTURES="52-real;61-real"` and
+  `-DSTRATA_INK_CUDA_ARCHS="52-real;61-real"` (real-only `sm_52` + `sm_61`
+  SASS, no PTX), packaged as `MaxTrata-<version>-<platform>-sm52-sm61`.
+  Validated on a Quadro P4000 (single and mixed with sm_52 cards); `sm_61`
+  uses native `__dp4a` (`IDP.4A.S8.S8`), `sm_52` uses 4× `vmad`, and a source
+  build with `52-real` remains the sm_52-only regression gate.
+- **Mixed `sm_52` + `sm_61` expert parallel:** the planner admits both compute
+  capabilities and all supported cards in one EP plan, including mixed-arch
+  pairs and triples. Measured draft-off: P4000 only ~26 tok/s, P4000 + M5000
+  ~37.6 tok/s, P4000 + M5000 + M2000 ~38.7 tok/s; lookup drafting measured
+  72.8–84.9 tok/s on mixed EP.
+
+### Changed
+
+- **Two-card mixed EP K/V placement:** reserves the unembed screen and a
+  4K-token global K/V window on the primary card when the peer still holds all
+  experts. At 4K all global K/V stays in VRAM; at 16K the first 5,120
+  positions stay in VRAM and the tail maps to host. Measured `0,1` draft off:
+  1024/2630/4096 prompts 270.0/263.1/267.3 ppts and 37.85/38.15/37.5 tok/s;
+  7848 prefill 258.3 ppts (digest `9b15fed64ef16980`). `--kv-offload off`
+  auto-sizes a 16K startup to about 12.5K instead of clamping to 256 tokens.
+- **Build-graph check:** now allows enabled DSpark headers in the Maxwell
+  build-graph validation.
+
 ## [0.2.3] - 2026-12-24
 
 ### Added

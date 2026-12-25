@@ -933,7 +933,7 @@ def context_from_config(cfg: dict[str, Any], *, engine_backend: str | None, opts
     nvidia_used = [g for g in used if str(g.get("vendor") or "").lower() == "nvidia"
                    or (not g.get("vendor") and "compute_cap" in g)]
     caps = tuple(cc for g in nvidia_used if (cc := tune_machine._compute_cap(g.get("compute_cap"))) is not None)
-    maxwell = bool(nvidia_used) and len(caps) == len(nvidia_used) and all(cc in (50, 52) for cc in caps)
+    maxwell = bool(nvidia_used) and len(caps) == len(nvidia_used) and all(cc in (50, 52, 61) for cc in caps)
     backend = engine_backend or ("cuda" if any(g.get("vendor") == "nvidia" for g in cards) else
                                  "hip" if any(g.get("vendor") == "amd" for g in cards) else "cpu")
     arch = None

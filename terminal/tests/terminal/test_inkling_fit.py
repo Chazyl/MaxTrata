@@ -182,6 +182,9 @@ class TestInklingFitAndHardwareSelection(unittest.TestCase):
         self.assertEqual(f_m4, ["--gpus", "4"])
         f_mixed_m = inkling_fit.multi_gpu_flags([{"vram_gb": 8, "arch": "sm_52"}, {"vram_gb": 8, "arch": "sm_86"}])
         self.assertEqual(f_mixed_m, ["--gpus", "2", "--layer-split", "auto"])
+        # sm_52 + sm_61 share the dual-arch kernel source: mixed EP by default.
+        f_mixed_p = inkling_fit.multi_gpu_flags([{"vram_gb": 8, "arch": "sm_52"}, {"vram_gb": 8, "arch": "sm_61"}])
+        self.assertEqual(f_mixed_p, ["--gpus", "2"])
         f_unknown = inkling_fit.multi_gpu_flags([{"vram_gb": 8}, {"vram_gb": 8}])
         self.assertEqual(f_unknown, ["--gpus", "2", "--layer-split", "auto"])
         # 2x 16 GiB GPUs (e.g. RTX 5080 + RTX 5070 Ti) fit SQ-15, SQ-20, UD-Q4_K_XL, UD-Q8_K_XL 100% in VRAM

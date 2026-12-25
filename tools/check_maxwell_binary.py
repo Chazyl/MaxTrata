@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-closed fatbin / PTX / SASS audit for the opt-in Maxwell (sm_52) Inkling binary.
+"""Fail-closed fatbin / PTX / SASS audit for the opt-in Maxwell/Pascal (sm_52 + sm_61) Inkling binary.
 
 Standard library only.  This tool never builds anything: it shells to the
-existing ``cuobjdump`` and rejects anything that is not a pure sm_52 SASS
-image built from the guarded f32 old path.
+existing ``cuobjdump`` and rejects anything that is not a real-only sm_52
+(and optionally sm_61) SASS image built from the guarded f32 old path.
 
 Usage:
   check_maxwell_binary.py --binary /work/builds/.../strata-inkling
@@ -11,14 +11,15 @@ Usage:
   check_maxwell_binary.py --self-test
 
 Fail-closed rules (a missing binary or cuobjdump is never a pass):
-  * ``cuobjdump -lelf``: at least one cubin; every arch token exactly
-    ``sm_52``; reject any ``sm_<other>`` and any ``compute_*`` token.
+  * ``cuobjdump -lelf``: at least the required ``sm_52`` cubin; every arch
+    token in ``sm_52`` / ``sm_61``; reject any other ``sm_<other>`` and any
+    ``compute_*`` token.
   * ``cuobjdump -lptx``: reject any ``PTX file`` line.
   * ``cuobjdump -sass``: reject the scalar-half/half2 arithmetic family
     (HFMA/HMUL/HADD/HSET by prefix), the tensor-core MMA family
-    (HMMA/IMMA/BMMA/QMMA/OMMA), the cp.async/LDGSTS family, the ldmatrix
-    family (LDSM), and the DP4A family (IDP).  ``F2F`` storage conversions
-    are ignored.
+    (HMMA/IMMA/BMMA/QMMA/OMMA), the cp.async/LDGSTS family, and the ldmatrix
+    family (LDSM).  The DP4A family (IDP) is allowed only in sm_61 SASS, where
+    native ``__dp4a`` is selected.  ``F2F`` storage conversions are ignored.
 """
 import argparse
 import hashlib
@@ -28,22 +29,26 @@ import re
 import subprocess
 import sys
 
-MAXWELL_ARCH = "sm_52"
+MAXWELL_ARCHS = ("sm_52", "sm_61")
+REQUIRED_ARCH = "sm_52"
+DP4A_ARCH = "sm_61"
 
 # Instruction mnemonic prefixes that must never appear in the shipped SASS.
 # Matching is by prefix so scalar (e.g. HADD) and packed (e.g. HADD2) forms and
-# qualifier tails (e.g. HMMA.16816.F32, IDP.4A.S8.S8) are both rejected.
+# qualifier tails (e.g. HMMA.16816.F32) are both rejected.
 FORBIDDEN_PREFIXES = (
     "HFMA", "HMUL", "HADD", "HSET",          # scalar half and half2 arithmetic
     "HMMA", "IMMA", "BMMA", "QMMA", "OMMA",  # tensor-core MMA family
     "LDGSTS",                                 # cp.async
     "LDSM",                                   # ldmatrix
-    "IDP",                                    # DP4A (incl. IDP.4A)
 )
+DP4A_PREFIXES = ("IDP",)                      # native DP4A, allowed only on sm_61
+ALL_CHECKED_PREFIXES = FORBIDDEN_PREFIXES + DP4A_PREFIXES
 
 _TOKEN_RE = re.compile(r"\b[A-Z][A-Z0-9_.]*\b")
 # Arch tokens: sm_XX or compute_XX, as they appear in a cuobjdump listing name.
 _ARCH_RE = re.compile(r"\b(sm_\d+|compute_\d+)\b")
+_CODE_FOR_RE = re.compile(r"\bcode\s+for\s+(sm_\d+)\b")
 _PTX_FILE_RE = re.compile(r"\bPTX\s+file\b", re.IGNORECASE)
 _CUBIN_RE = re.compile(r"\.cubin\b")
 
@@ -70,10 +75,10 @@ def elf_errors(listing):
     for tok in compute_arches:
         errors.append("cuobjdump -lelf: forbidden PTX target token %r" % tok)
     for tok in sm_arches:
-        if tok != MAXWELL_ARCH:
+        if tok not in MAXWELL_ARCHS:
             errors.append("cuobjdump -lelf: non-Maxwell cubin arch %r" % tok)
-    if not errors and MAXWELL_ARCH not in sm_arches:
-        errors.append("cuobjdump -lelf: no %s cubin found" % MAXWELL_ARCH)
+    if REQUIRED_ARCH not in sm_arches:
+        errors.append("cuobjdump -lelf: no %s cubin found" % REQUIRED_ARCH)
     return errors
 
 
@@ -87,11 +92,19 @@ def ptx_errors(listing):
 
 
 def sass_hits(listing):
-    """Return [(token, line)] for every forbidden SASS mnemonic occurrence."""
+    """Return [(token, line)] for every forbidden SASS mnemonic occurrence.
+
+    Follows ``code for sm_XX`` section headers; IDP is allowed only on sm_61.
+    """
     hits = []
+    arch = REQUIRED_ARCH
     for line in listing.splitlines():
+        m = _CODE_FOR_RE.search(line)
+        if m:
+            arch = m.group(1)
+        prefixes = FORBIDDEN_PREFIXES if arch == DP4A_ARCH else ALL_CHECKED_PREFIXES
         for token in _TOKEN_RE.findall(line):
-            for prefix in FORBIDDEN_PREFIXES:
+            for prefix in prefixes:
                 if token.startswith(prefix):
                     hits.append((token, line.strip()))
                     break
@@ -145,9 +158,9 @@ def audit_binary(binary, cuobjdump="cuobjdump", timeout=300):
         raise AuditError("could not hash binary: %s" % exc)
 
     arches = sorted({tok for tok in _ARCH_RE.findall(elf)})
-    counts = {prefix: 0 for prefix in FORBIDDEN_PREFIXES}
+    counts = {prefix: 0 for prefix in ALL_CHECKED_PREFIXES}
     for token, _line in sass_hits(sass):
-        for prefix in FORBIDDEN_PREFIXES:
+        for prefix in ALL_CHECKED_PREFIXES:
             if token.startswith(prefix):
                 counts[prefix] += 1
                 break
@@ -185,15 +198,20 @@ def _selftest():
         expect(errs != [], "forbidden %s case not rejected" % label)
 
     clean_elf = "ELF file    1: strata-inkling.sm_52.cubin\n"
+    dual_elf = ("ELF file    1: strata-inkling.1.sm_52.cubin\n"
+                "ELF file    2: strata-inkling.2.sm_61.cubin\n")
     clean_sass = (
         "/* 0000 */ F2F.F16.F32 R1, R2 ;\n"
         "/* 0010 */ FFMA R4, R5, R6, R7 ;\n"
         "/* 0020 */ IMAD R8, R9, R10, R11 ;\n"
     )
     clean(clean_elf, "", clean_sass, "sm_52/empty-PTX/clean-SASS")
+    clean(dual_elf, "", clean_sass + "\tcode for sm_61\n/* 0000 */ IDP.4A.S8.S8 R4, R5, R6, R7 ;\n",
+          "sm_52+sm_61/empty-PTX/IDP-on-sm_61")
 
     # ELF arch rejections.
     rejected(elf_errors("ELF file    1: strata-inkling.sm_75.cubin\n"), "sm_75")
+    rejected(elf_errors("ELF file    1: strata-inkling.sm_61.cubin\n"), "sm_61-only")
     rejected(elf_errors("ELF file    1: strata-inkling.sm_52.cubin\n"
                         "ELF file    2: strata-inkling.sm_75.cubin\n"), "sm_52+sm_75")
     rejected(elf_errors("ELF file    1: strata-inkling.compute_52.cubin\n"), "compute_52")
@@ -223,6 +241,9 @@ def _selftest():
     }
     for prefix, line in representative.items():
         rejected(sass_errors(line), prefix)
+    rejected(sass_errors("\tcode for sm_52\n" + representative["IDP"]), "IDP on sm_52")
+    expect(sass_errors("\tcode for sm_61\n" + representative["IDP"]) == [],
+           "IDP on sm_61 rejected")
 
     # F2F conversions are legitimate storage conversions and must pass.
     expect(sass_errors("/* 0000 */ F2F.F32.F16 R1, R2 ;\n"
@@ -242,7 +263,7 @@ def _selftest():
 # ---------------------------------------------------------------------------
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Fail-closed Maxwell (sm_52) binary ISA audit.")
+    parser = argparse.ArgumentParser(description="Fail-closed Maxwell/Pascal (sm_52 + sm_61) binary ISA audit.")
     parser.add_argument("--binary")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--cuobjdump", default="cuobjdump")

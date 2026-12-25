@@ -180,6 +180,9 @@ class ConditionsAndArms(unittest.TestCase):
         caps_only = inkling_ctx(maxwell=False, caps=(52, 52))
         self.assertTrue(tune_knobs.condition_holds("maxwell", caps_only))
         self.assertEqual(tune_knobs.machine_classes(caps_only), ["M"])
+        mixed_caps = inkling_ctx(maxwell=False, caps=(52, 61))
+        self.assertTrue(tune_knobs.condition_holds("maxwell", mixed_caps))
+        self.assertEqual(tune_knobs.machine_classes(mixed_caps), ["M"])
 
     def test_maxwell_three_gpu_plan(self):
         ctx = inkling_ctx(allow_placement=True)

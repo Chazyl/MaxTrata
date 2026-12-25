@@ -144,6 +144,31 @@ int main() {
         assert(r.used[0] > r.used[1]);
         assert(r.count[0] + r.count[1] == L * E);
     }
+    // 2x P4000 (sm_61) -> EP; mixed P4000 (sm_61) + M5000 (sm_52) -> EP from one dual-arch source
+    {
+        InkGpuHw h[2] = {gpu(0, 61, 14, 1480, 243.33, 8.0), gpu(1, 61, 14, 1480, 243.33, 8.0)};
+        set_p2p(h, 2, false);
+        auto p = ink_choose_gpu_plan(h, 2, true, true, false, false);
+        assert(p.mode == InkGpuMode::ExpertParallel && p.same_cc);
+        assert(p.weights[0] == 1.0 && p.weights[1] == 1.0);
+        InkGpuHw mixed[2] = {h[0], m5000(1)};
+        set_p2p(mixed, 2, false);
+        auto mm = ink_choose_gpu_plan(mixed, 2, true, true, false, false);
+        assert(mm.mode == InkGpuMode::ExpertParallel && !mm.same_cc);
+        assert(mm.n_peers == 1 && !mm.p2p_any);   // pinned-host per pair when P2P=0
+        assert(mm.weights[0] == 1.0 && mm.weights[1] == 1.2);
+        // The mixed plan still falls back to layer-split when VRAM does not fit or the user forces it.
+        auto nofit = ink_choose_gpu_plan(mixed, 2, false, true, false, false);
+        assert(nofit.mode == InkGpuMode::LayerSplit);
+        auto forced_ls = ink_choose_gpu_plan(mixed, 2, true, true, false, true);
+        assert(forced_ls.mode == InkGpuMode::LayerSplit);
+        // A 3-card mixed set (sm_61 + 2x sm_52) also uses EP with per-lane weights.
+        InkGpuHw h3[3] = {h[0], m5000(1), m2000(2)};
+        set_p2p(h3, 3, false);
+        auto m3 = ink_choose_gpu_plan(h3, 3, true, true, false, false);
+        assert(m3.mode == InkGpuMode::ExpertParallel && !m3.same_cc && m3.n_peers == 2);
+        assert(m3.weights[0] == 1.0 && m3.weights[1] == 1.2 && m3.weights[2] == 2.8);
+    }
     // sm_50 is Maxwell but not the validated sm_52 kernel build: Python and C++ both fall back to layer split.
     {
         InkGpuHw h[2] = {gpu(0, 50, 12, 1000, 180.0, 8.0), gpu(1, 50, 12, 1000, 180.0, 8.0)};

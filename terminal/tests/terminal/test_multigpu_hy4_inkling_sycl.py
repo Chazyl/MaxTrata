@@ -96,6 +96,17 @@ class InklingKindMultiGpuTests(unittest.TestCase):
             args_roles = inkling_kind.engine_args(cfg_roles, "x", announce=False)
             self.assertNotIn("--layer-split", args_roles)
             self.assertNotIn("--ep-split", args_roles)
+        # Mixed sm_61 + sm_52 (dual-arch source) is also expert-parallel by default.
+        mixed_caps = {0: 61, 1: 52, 2: 52}
+        with mock.patch.object(inkling_kind, "probe", return_value=None), \
+                mock.patch.object(inkling_kind, "_gpu_compute_caps", return_value=mixed_caps), \
+                mock.patch.object(inkling_kind, "_gpu_descriptors", return_value=[]):
+            for gpu, want_ord in (([0, 1], "1,0"), ([0, 1, 2], "2,0,1")):
+                cfg = {"arch": "inkling2_loop", "backend": "cuda", "gpu": gpu, "args": list(self.BASE)}
+                args = inkling_kind.engine_args(cfg, "x", announce=False)
+                self.assertEqual(args[args.index("--gpus") + 1], want_ord, gpu)
+                self.assertNotIn("--layer-split", args, gpu)
+                self.assertNotIn("--ep-split", args, gpu)
 
     def test_non_maxwell_mixed_and_unknown_caps_keep_layer_split_auto(self):
         for caps, gpu in (({0: 120, 1: 120}, [0, 1]), ({0: 86, 1: 89}, [0, 1]), ({0: 52, 1: 86}, [0, 1]),

@@ -1,9 +1,9 @@
-# cmake/strata_maxwell.cmake - the opt-in Maxwell (sm_52) Inkling build path.
+# cmake/strata_maxwell.cmake - the opt-in Maxwell/Pascal (sm_52 + sm_61) Inkling build path.
 #
 # STRATA_INK_MAXWELL is a fork-only switch: when ON it accepts only Linux or
 # Windows x86-64 with CUDA 12.8/12.9, normalizes both architecture controls to
-# the real-only 52-real value before enable_language(CUDA), and leaves every
-# other build bit identical.  The predicates below are pure so the
+# real-only sm_52 (and optionally sm_61) before enable_language(CUDA), and leaves
+# every other build bit identical.  The predicates below are pure so the
 # configure-only matrix test (tests/cmake/ink_maxwell_test.cmake) can exercise
 # them without a compiler.
 
@@ -17,14 +17,49 @@ function(strata_maxwell_platform_supported out system_name processor)
   endif()
 endfunction()
 
-# True only for the exact architecture inputs 52 or 52-real.  Lists, native, all,
-# all-major, sm_52, 52-virtual and every other value are rejected.
+# True only for a semicolon list of sm_52 / sm_61 real-only values: 52, 52-real,
+# 61, 61-real, or a combination containing 52 (e.g. "52;61", "52-real;61-real").
+# native, all, all-major, sm_52, 52-virtual, duplicates and every other value
+# are rejected.
 function(strata_maxwell_arch_value_supported out value)
-  if("${value}" STREQUAL "52" OR "${value}" STREQUAL "52-real")
-    set(${out} TRUE PARENT_SCOPE)
-  else()
-    set(${out} FALSE PARENT_SCOPE)
+  set(_ok TRUE)
+  set(_seen52 FALSE)
+  set(_seen61 FALSE)
+  foreach(_item IN LISTS value)
+    if("${_item}" STREQUAL "52" OR "${_item}" STREQUAL "52-real")
+      if(_seen52)
+        set(_ok FALSE)
+        break()
+      endif()
+      set(_seen52 TRUE)
+    elseif("${_item}" STREQUAL "61" OR "${_item}" STREQUAL "61-real")
+      if(_seen61)
+        set(_ok FALSE)
+        break()
+      endif()
+      set(_seen61 TRUE)
+    else()
+      set(_ok FALSE)
+      break()
+    endif()
+  endforeach()
+  if(NOT _seen52)
+    set(_ok FALSE)
   endif()
+  set(${out} ${_ok} PARENT_SCOPE)
+endfunction()
+
+# Normalize an accepted value to real-only arch tokens (52-real;61-real).
+function(strata_maxwell_arch_normalized out value)
+  set(_result "")
+  foreach(_item IN LISTS value)
+    if("${_item}" STREQUAL "52" OR "${_item}" STREQUAL "52-real")
+      list(APPEND _result "52-real")
+    elseif("${_item}" STREQUAL "61" OR "${_item}" STREQUAL "61-real")
+      list(APPEND _result "61-real")
+    endif()
+  endforeach()
+  set(${out} "${_result}" PARENT_SCOPE)
 endfunction()
 
 # True for CUDA 12.8 <= version < 13.0 (CUDA 13 dropped sm_52).
@@ -40,7 +75,9 @@ function(strata_maxwell_cuda_version_supported out version)
   endif()
 endfunction()
 
-# Validate the opt-in Maxwell request and force 52-real before enable_language(CUDA).
+# Validate the opt-in Maxwell request and force real-only archs before enable_language(CUDA).
+# An explicit sm_52-only request stays 52-real (regression gate); any other accepted
+# request or an unset arch defaults to the dual 52-real;61-real fatbin.
 # No-op when STRATA_INK_MAXWELL is not ON, so the upstream default path is unchanged.
 # Every rejection names STRATA_INK_MAXWELL for stable configure-rejection checks.
 function(strata_maxwell_validate_and_normalize)
@@ -57,25 +94,30 @@ function(strata_maxwell_validate_and_normalize)
   if(NOT _strata_maxwell_platform)
     message(FATAL_ERROR "STRATA_INK_MAXWELL requires Linux or Windows x86-64 (got system '${CMAKE_SYSTEM_NAME}', processor '${CMAKE_SYSTEM_PROCESSOR}')")
   endif()
-  if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
-    strata_maxwell_arch_value_supported(_strata_maxwell_arch_ok "${CMAKE_CUDA_ARCHITECTURES}")
-    if(NOT _strata_maxwell_arch_ok)
-      message(FATAL_ERROR "STRATA_INK_MAXWELL accepts CMAKE_CUDA_ARCHITECTURES of only 52 or 52-real (got '${CMAKE_CUDA_ARCHITECTURES}')")
+  set(_strata_maxwell_requested "")
+  foreach(_src CMAKE_CUDA_ARCHITECTURES STRATA_INK_CUDA_ARCHS)
+    if(DEFINED ${_src} AND NOT "${${_src}}" STREQUAL "")
+      strata_maxwell_arch_value_supported(_strata_maxwell_arch_ok "${${_src}}")
+      if(NOT _strata_maxwell_arch_ok)
+        message(FATAL_ERROR "STRATA_INK_MAXWELL accepts ${_src} of only 52/61 real archs (got '${${_src}}')")
+      endif()
+      if("${_strata_maxwell_requested}" STREQUAL "")
+        set(_strata_maxwell_requested "${${_src}}")
+      endif()
     endif()
-  endif()
-  if(DEFINED STRATA_INK_CUDA_ARCHS AND NOT "${STRATA_INK_CUDA_ARCHS}" STREQUAL "")
-    strata_maxwell_arch_value_supported(_strata_maxwell_ink_arch_ok "${STRATA_INK_CUDA_ARCHS}")
-    if(NOT _strata_maxwell_ink_arch_ok)
-      message(FATAL_ERROR "STRATA_INK_MAXWELL accepts STRATA_INK_CUDA_ARCHS of only 52 or 52-real (got '${STRATA_INK_CUDA_ARCHS}')")
-    endif()
-  endif()
-  if((NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
-     AND DEFINED ENV{CUDAARCHS} AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
+  endforeach()
+  if("${_strata_maxwell_requested}" STREQUAL "" AND DEFINED ENV{CUDAARCHS} AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
     strata_maxwell_arch_value_supported(_strata_maxwell_env_arch_ok "$ENV{CUDAARCHS}")
     if(NOT _strata_maxwell_env_arch_ok)
-      message(FATAL_ERROR "STRATA_INK_MAXWELL accepts CUDAARCHS of only 52 or 52-real (got '$ENV{CUDAARCHS}')")
+      message(FATAL_ERROR "STRATA_INK_MAXWELL accepts CUDAARCHS of only 52/61 real archs (got '$ENV{CUDAARCHS}')")
     endif()
+    set(_strata_maxwell_requested "$ENV{CUDAARCHS}")
   endif()
-  set(CMAKE_CUDA_ARCHITECTURES "52-real" CACHE STRING "CUDA architectures" FORCE)
-  set(STRATA_INK_CUDA_ARCHS "52-real" CACHE STRING "Inkling CUDA architectures" FORCE)
+  if("${_strata_maxwell_requested}" STREQUAL "")
+    set(_strata_maxwell_normalized "52-real;61-real")
+  else()
+    strata_maxwell_arch_normalized(_strata_maxwell_normalized "${_strata_maxwell_requested}")
+  endif()
+  set(CMAKE_CUDA_ARCHITECTURES "${_strata_maxwell_normalized}" CACHE STRING "CUDA architectures" FORCE)
+  set(STRATA_INK_CUDA_ARCHS "${_strata_maxwell_normalized}" CACHE STRING "Inkling CUDA architectures" FORCE)
 endfunction()

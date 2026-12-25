@@ -1617,7 +1617,7 @@ struct InkDSpark {
     }
 
     void cache_weights_vram_if_host_mapped() {
-        if (m.sm_cc != 52 || !m.q8row_f32 || m.man.dspark.empty()) return;
+        if (!ink_cc_lacks_hw_dp4a(m.sm_cc) || !m.q8row_f32 || m.man.dspark.empty()) return;
         size_t total = 0;
         bool host_mapped = false;
         for (const auto& kv : m.man.dspark) {
@@ -1699,7 +1699,7 @@ struct InkDSpark {
             if (end && *end == '\0' && v >= 64 && v <= 2048) K_cand = m.all_sf4_vram ? (int)std::min(v, 128l) : (int)v;
         }
 #if defined(STRATA_INK_MAXWELL)
-        else if (m.sm_cc == 52 && ink_dspark_screen4_env() && !m.all_sf4_vram) {
+        else if (ink_cc_lacks_hw_dp4a(m.sm_cc) && ink_dspark_screen4_env() && !m.all_sf4_vram) {
             K_cand = 1024;   // q4 screen is noisier: a wider exact-scored pool restores candidate recall
         }
 #endif
@@ -2776,7 +2776,7 @@ struct InkDSpark {
         const auto& ti_rpb = m.tinfo("dspark.markov_head.rnn_proj.bias");
         const auto& ti_hob = m.tinfo("dspark.markov_head.hidden_out.bias");
         const auto& ti_un  = m.tinfo("model.llm.unembed.weight");
-        const bool use_dp4a_cand = (m.unembed_screen.ready && (m.sm_cc == 61 || m.sm_cc >= 75));
+        const bool use_dp4a_cand = (m.unembed_screen.ready && ink_cc_has_hw_dp4a(m.sm_cc) && m.sm_cc != 70);
 
         const int32_t* prev_ptr = d_anchor_id;
         for (int s = 0; s < nd; ++s) {
@@ -2817,7 +2817,7 @@ struct InkDSpark {
         const auto& ti_rpb = m.tinfo("dspark.markov_head.rnn_proj.bias");
         const auto& ti_hob = m.tinfo("dspark.markov_head.hidden_out.bias");
         const auto& ti_un  = m.tinfo("model.llm.unembed.weight");
-        const bool use_dp4a_cand = (m.unembed_screen.ready && (m.sm_cc == 61 || m.sm_cc >= 75));
+        const bool use_dp4a_cand = (m.unembed_screen.ready && ink_cc_has_hw_dp4a(m.sm_cc) && m.sm_cc != 70);
 
         k_dspark_beam_init<<<1, 256, 0, r.st>>>(
             d_anchor_id, d_beam_state, d_beam_prev_tok, d_beam_logp, d_beam_node,

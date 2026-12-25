@@ -3,8 +3,11 @@
 Pure stdlib and hardware-agnostic: the engine probes the same properties
 (compute capability, SMs, cores, clock, VRAM, bandwidth, P2P) and runs the same
 cost model.  The planner chooses single-GPU, expert-parallel across all
-selected cards, or pipeline layer-split (2..4 cards).  Extend EP_ARCHS when a
-new compute capability gains EP kernels (sm_61 is the next candidate).
+selected cards, or pipeline layer-split (2..4 cards).  EP_ARCHS lists the
+compute capabilities with EP kernels in the dual-arch Maxwell/Pascal build;
+those architectures share one kernel source, so a mixed set drawn only from
+EP_ARCHS (sm_52 + sm_61) can also run expert-parallel.  Unsupported or mixed
+unsupported capabilities fall back to layer-split.
 """
 
 from __future__ import annotations
@@ -14,7 +17,7 @@ from typing import Any, Iterable
 
 MAX_GPUS = 4
 MAX_PEERS = MAX_GPUS - 1
-EP_ARCHS = (52,)       # sm_61 plugs in here when its EP path is ported
+EP_ARCHS = (52, 61)    # sm_52 (Maxwell) and sm_61 (Pascal) share one dual-arch EP kernel source
 
 
 def arch_number(gpu: dict | None) -> int | None:
@@ -334,7 +337,9 @@ def plan_gpus(gpus: list[dict] | None, *, model_gb: float | None = None, dense_g
                 "prefill_gpu": gpu_prefill_info(descs[:1], layer_split=False)}
 
     same_cc = all(d["cc"] == descs[0]["cc"] for d in descs)
-    ep_ok = same_cc and descs[0]["cc"] in ep_archs
+    # Every selected card must be on an EP-capable architecture; the kernel build is shared by all
+    # capabilities in ep_archs, so sm_52 + sm_61 mixed is valid expert-parallel.
+    ep_ok = bool(descs) and all(d["cc"] in ep_archs for d in descs)
     if model_gb is None:
         fits: bool | None = None
         budget = None
@@ -371,7 +376,7 @@ def plan_gpus(gpus: list[dict] | None, *, model_gb: float | None = None, dense_g
         else:
             mode = "layer_split"
             flags = ["--gpus", gpu_spec, "--layer-split", "auto"]
-            reason = "explicit expert parallel needs same EP-capable CC; layer-split fallback"
+            reason = "explicit expert parallel needs every GPU on a supported EP capability; layer-split fallback"
     elif forced in ("layer_split", "layer-split", "ls"):
         mode = "layer_split"
         flags = ["--gpus", gpu_spec, "--layer-split", "auto"]
@@ -392,11 +397,12 @@ def plan_gpus(gpus: list[dict] | None, *, model_gb: float | None = None, dense_g
     elif ep_ok and fits is not False:
         mode = "ep"
         flags = ["--gpus", gpu_spec]
-        reason = "same compute capability; experts fit combined VRAM" if fits else "same compute capability (VRAM fit not evaluated)"
+        reason = ("experts fit combined VRAM" if same_cc else "mixed EP-capable architectures; experts fit combined VRAM") if fits else (
+            "experts fit combined VRAM not evaluated" if same_cc else "mixed EP-capable architectures (VRAM fit not evaluated)")
     else:
         mode = "layer_split" if n >= 2 else "single"
         flags = ["--gpus", gpu_spec, "--layer-split", "auto"] if mode == "layer_split" else []
-        if not same_cc:
+        if not ep_ok and not same_cc:
             reason = "mixed compute capability"
         elif not ep_ok:
             reason = "expert parallel is not compiled for this architecture"

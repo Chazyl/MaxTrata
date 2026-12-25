@@ -473,10 +473,24 @@ __device__ __forceinline__ void atomic_add_f64(double* addr, double val) {
 #endif
 }
 
-// Hardware dp4a (SASS IDP.4A.S8.S8) exists on sm_61 (Pascal GP102/104/106), sm_70 (Volta: measured on a V100, cuobjdump shows IDP.4A and __dp4a runs 2.1x faster than the four-multiply form) and
-// sm_75+ (Turing..Blackwell). Maxwell (sm_52) and sm_60 (P100) have none: the exact PTX vmad byte-select emulation runs there.
+// Capability primitives shared by every kernel source (one source, compiled for every target arch):
+// hardware DP4A (SASS IDP.4A.S8.S8) exists on sm_61 (Pascal GP102/104/106), sm_70 (Volta) and sm_75+;
+// Maxwell (sm_52) and sm_60 (P100) have none and use the exact PTX vmad byte-select emulation.
+// Host dispatch uses the matching compute-capability predicates so a new non-tensor-core arch does not
+// need its own kernel copy or new arch-name checks.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
+#define INK_DEVICE_HAS_DP4A 1
+#else
+#define INK_DEVICE_HAS_DP4A 0
+#endif
+
+__device__ __forceinline__ constexpr bool ink_has_dp4a() { return INK_DEVICE_HAS_DP4A != 0; }
+
+inline bool ink_cc_has_hw_dp4a(int cc) { return cc >= 61; }
+inline bool ink_cc_lacks_hw_dp4a(int cc) { return cc >= 50 && cc < 61; }
+
 __device__ __forceinline__ int32_t dp4a_i8(uint32_t a, uint32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && !defined(STRATA_INK_MAXWELL)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610)
     return __dp4a((int)a, (int)b, c);
 #elif defined(__CUDA_ARCH__)
     int32_t r = c;
@@ -514,6 +528,23 @@ __device__ __forceinline__ float dot4_i8_f32(uint32_t a, uint32_t b) {
 }
 __device__ __forceinline__ float dot4_f32(float4 a, float4 b) {
     return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+// Capability-selected 16-byte int8 dot used by the Q8_ROW GEMV kernels. F32DOT asks for the
+// Maxwell PRMT/float dot; on a device with hardware DP4A (sm_61+) the native instruction is used
+// instead so one host dispatch and one kernel source are optimal on both sm_52 and sm_61.
+template <bool F32DOT>
+__device__ __forceinline__ float ink_dot16_i8(uint4 w, uint4 x) {
+    if constexpr (F32DOT && !ink_has_dp4a()) {
+        return dot4_i8_f32(w.x, x.x) + dot4_i8_f32(w.y, x.y)
+             + dot4_i8_f32(w.z, x.z) + dot4_i8_f32(w.w, x.w);
+    } else {
+        int32_t s = dp4a_i8(w.x, x.x, 0);
+        s = dp4a_i8(w.y, x.y, s);
+        s = dp4a_i8(w.z, x.z, s);
+        s = dp4a_i8(w.w, x.w, s);
+        return (float)s;
+    }
 }
 
 __device__ __forceinline__ float warp_sum(float v) {

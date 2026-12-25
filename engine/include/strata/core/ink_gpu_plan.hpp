@@ -52,9 +52,10 @@ inline int ink_gpu_cores_per_sm(int cc) {
 }
 
 // Architectures whose EP kernels are compiled and validated in this build.
-// sm_61 can be enabled here once its kernel guards/ports exist.
+// Both sm_52 and sm_61 share the dual-arch Maxwell/Pascal kernels: one kernel source is compiled for
+// both arches and selects DP4A vs vmad per device, so mixed sm_52 + sm_61 can run one EP plan.
 inline bool ink_gpu_ep_arch_supported(int cc) {
-    return cc == 52;
+    return cc == 52 || cc == 61;
 }
 
 // Per-lane cost weight: expected time per expert byte relative to lane 0.
@@ -105,11 +106,10 @@ inline InkGpuPlan ink_choose_gpu_plan(const InkGpuHw* hw, int n, bool fits_vram,
     ink_gpu_lane_weights(hw, p.n_gpus, p.weights);
     bool same_cc = true;
     bool ep_arch_ok = true;
-    for (int i = 1; i < p.n_gpus; ++i) {
+    for (int i = 0; i < p.n_gpus; ++i) {
         if (hw[i].cc != hw[0].cc) same_cc = false;
         if (!ink_gpu_ep_arch_supported(hw[i].cc)) ep_arch_ok = false;
     }
-    if (!ink_gpu_ep_arch_supported(hw[0].cc)) ep_arch_ok = false;
     p.same_cc = same_cc;
     p.p2p_any = false;
     for (int i = 0; i < p.n_gpus; ++i)
@@ -121,7 +121,9 @@ inline InkGpuPlan ink_choose_gpu_plan(const InkGpuHw* hw, int n, bool fits_vram,
         p.reason = "forced layer split";
         return p;
     }
-    const bool ep_ok = allow_ep && same_cc && ep_arch_ok;
+    // Every selected GPU must be an EP-capable architecture; sm_52 and sm_61 share one kernel
+    // source, so mixed compute capabilities inside that family are valid for EP.
+    const bool ep_ok = allow_ep && ep_arch_ok;
     if (force_ep && ep_ok) {
         p.mode = InkGpuMode::ExpertParallel;
         p.n_peers = p.n_gpus - 1;
@@ -132,11 +134,12 @@ inline InkGpuPlan ink_choose_gpu_plan(const InkGpuHw* hw, int n, bool fits_vram,
     if (ep_ok && fits_vram) {
         p.mode = InkGpuMode::ExpertParallel;
         p.n_peers = p.n_gpus - 1;
-        p.reason = "experts, dense and KV fit combined VRAM";
+        p.reason = same_cc ? "experts, dense and KV fit combined VRAM"
+                           : "mixed EP-capable architectures; experts, dense and KV fit combined VRAM";
         return p;
     }
     p.mode = InkGpuMode::LayerSplit;
-    p.reason = !same_cc ? "mixed compute capability" : (!ep_arch_ok ? "expert parallel not compiled for this architecture" :
+    p.reason = (!ep_arch_ok && !same_cc) ? "mixed compute capability" : (!ep_arch_ok ? "expert parallel not compiled for this architecture" :
                                                        (!fits_vram ? "experts do not fit combined VRAM" : "expert parallel disabled"));
     return p;
 }

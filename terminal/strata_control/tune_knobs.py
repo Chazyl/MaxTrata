@@ -219,8 +219,8 @@ class Context:
     family: str = "flash-next"            # flash-next | qwen36 | inkling-2-mini
     gpu_count: int = 1
     vram_mib: int = 0                     # the card the model runs on (smallest if several)
-    maxwell: bool = False                 # all used NVIDIA cards are Maxwell (compute capability 5.0/5.2)
-    compute_caps: tuple[int, ...] = ()    # used NVIDIA cards' compute capabilities (52 = 5.2)
+    maxwell: bool = False                 # all used NVIDIA cards are Maxwell/Pascal (5.0/5.2/6.1)
+    compute_caps: tuple[int, ...] = ()    # used NVIDIA cards' compute capabilities (52 = 5.2, 61 = 6.1)
     ram_gib: int = 0
     model_gib: float = 0.0
     hybrid_cpu: bool = False
@@ -239,7 +239,7 @@ class Context:
 def _is_maxwell(ctx: Context) -> bool:
     if ctx.maxwell:
         return True
-    return bool(ctx.compute_caps) and all(cc in (50, 52) for cc in ctx.compute_caps)
+    return bool(ctx.compute_caps) and all(cc in (50, 52, 61) for cc in ctx.compute_caps)
 
 
 def _layer_split_allows_ep(ctx: Context) -> bool:

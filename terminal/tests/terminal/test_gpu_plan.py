@@ -159,6 +159,38 @@ class PlanModeTests(unittest.TestCase):
         self.assertEqual(old["mode"], "layer_split")
         self.assertEqual(old["flags"], ["--gpus", "2", "--layer-split", "auto"])
 
+    def test_sm61_ep_and_mixed_sm52_sm61_ep(self):
+        p4000 = lambda i: card("Quadro P4000", 61, 8.0, 14, 1480.0, 243.33, i)
+        two = gpu_plan.plan_gpus([p4000(0), p4000(1)], model_gb=6.0, dense_gb=1.0, kv_gb=0.2)
+        self.assertEqual(two["mode"], "ep")
+        self.assertEqual(two["placements"][1]["transport"], "pinned-host")
+        mixed = gpu_plan.plan_gpus([p4000(0), m5000(1)], model_gb=6.0, dense_gb=1.0, kv_gb=0.2)
+        self.assertEqual(mixed["mode"], "ep")
+        self.assertEqual(mixed["n_peers"], 1)
+        self.assertIn("mixed EP-capable", mixed["reason"])
+        self.assertEqual(mixed["weights"], [1.0, 1.2])
+        self.assertEqual([x["gpu"] for x in mixed["placements"]], [0, 1])
+        self.assertEqual([x["transport"] for x in mixed["placements"]], ["main", "pinned-host"])
+        # Missing VRAM, explicit layer-split and unsupported EP pairs keep the layer-split fallback.
+        nofit = gpu_plan.plan_gpus([p4000(0), m5000(1)], model_gb=20.0, dense_gb=1.0, kv_gb=0.2)
+        self.assertEqual(nofit["mode"], "layer_split")
+        self.assertEqual(nofit["reason"], "experts do not fit combined VRAM")
+        ls = gpu_plan.plan_gpus([p4000(0), m5000(1)], model_gb=6.0, dense_gb=1.0, kv_gb=0.2,
+                                explicit_layer_split="auto")
+        self.assertEqual(ls["mode"], "layer_split")
+        self.assertEqual(ls["flags"], ["--gpus", "2", "--layer-split", "auto"])
+        # Reversed device order uses the same dual-arch plan with weights relative to the new primary.
+        rev = gpu_plan.plan_gpus([m5000(0), p4000(1)], model_gb=6.0, dense_gb=1.0, kv_gb=0.2)
+        self.assertEqual(rev["mode"], "ep")
+        self.assertEqual(rev["weights"], [1.0, 0.9])
+        self.assertEqual([x["gpu"] for x in rev["placements"]], [0, 1])
+        # 3-card mixed set: per-GPU weights.
+        m2000 = lambda i: card("M2000", 52, 4.0, 6, 1162.5, 105.7, i)
+        mixed3 = gpu_plan.plan_gpus([p4000(0), m5000(1), m2000(2)], model_gb=6.0, dense_gb=1.0, kv_gb=0.2)
+        self.assertEqual(mixed3["mode"], "ep")
+        self.assertEqual(mixed3["n_peers"], 2)
+        self.assertEqual(mixed3["weights"], [1.0, 1.2, 3.0])
+
     def test_explicit_flags_win(self):
         cards = [m5000(0), m5000(1)]
         ls = gpu_plan.plan_gpus(cards, model_gb=5.0, dense_gb=1.0, kv_gb=0.1,

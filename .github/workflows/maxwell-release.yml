@@ -33,7 +33,7 @@ jobs:
             version="${version:-0.0.0}-dev-${GITHUB_SHA::7}"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Building MaxTrata ${version} for sm_52"
+          echo "Building MaxTrata ${version} for sm_52 and sm_61"
 
   build-linux:
     needs: version
@@ -47,7 +47,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build sm_52 engine in CUDA 12.8 container
+      - name: Build dual-arch sm_52/sm_61 engine in CUDA 12.8 container
         shell: bash
         run: |
           set -euo pipefail
@@ -65,13 +65,13 @@ jobs:
                 -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
                 -DSTRATA_ENABLE_CUDA=ON \
                 -DSTRATA_INK_MAXWELL=ON \
-                -DCMAKE_CUDA_ARCHITECTURES=52-real \
-                -DSTRATA_INK_CUDA_ARCHS=52-real \
+                "-DCMAKE_CUDA_ARCHITECTURES=52-real;61-real" \
+                "-DSTRATA_INK_CUDA_ARCHS=52-real;61-real" \
                 -DSTRATA_BUILD_TESTS=OFF \
                 -DCMAKE_BUILD_TYPE=Release
               cmake --build build --target strata-inkling -j"$(nproc)"
               ./build/src/inkling2/strata-inkling --version
-              package="MaxTrata-${VERSION}-linux-x86_64-sm52"
+              package="MaxTrata-${VERSION}-linux-x86_64-sm52-sm61"
               stage="dist/${package}"
               mkdir -p "${stage}/bin" "${stage}/notices"
               cp build/src/inkling2/strata-inkling "${stage}/bin/"
@@ -85,10 +85,10 @@ jobs:
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52
+          name: MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52-sm61
           path: |
-            dist/MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52.tar.gz
-            dist/MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52.tar.gz.sha256
+            dist/MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52-sm61.tar.gz
+            dist/MaxTrata-${{ needs.version.outputs.version }}-linux-x86_64-sm52-sm61.tar.gz.sha256
           if-no-files-found: error
 
   build-windows:
@@ -114,7 +114,7 @@ jobs:
       - name: Set up MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Build sm_52 engine
+      - name: Build dual-arch sm_52/sm_61 engine
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -122,8 +122,8 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DSTRATA_ENABLE_CUDA=ON `
             -DSTRATA_INK_MAXWELL=ON `
-            -DCMAKE_CUDA_ARCHITECTURES=52-real `
-            -DSTRATA_INK_CUDA_ARCHS=52-real `
+            "-DCMAKE_CUDA_ARCHITECTURES=52-real;61-real" `
+            "-DSTRATA_INK_CUDA_ARCHS=52-real;61-real" `
             -DSTRATA_BUILD_TESTS=OFF `
             "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH\bin\nvcc.exe" `
             "-DCUDAToolkit_ROOT=$env:CUDA_PATH"
@@ -133,7 +133,7 @@ jobs:
           .\build\src\inkling2\strata-inkling.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $package = "MaxTrata-$env:VERSION-windows-x86_64-sm52"
+          $package = "MaxTrata-$env:VERSION-windows-x86_64-sm52-sm61"
           $stage = "dist\$package"
           New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\notices" | Out-Null
           Copy-Item build\src\inkling2\strata-inkling.exe "$stage\bin\"
@@ -158,10 +158,10 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52
+          name: MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52-sm61
           path: |
-            dist/MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52.zip
-            dist/MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52.zip.sha256
+            dist/MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52-sm61.zip
+            dist/MaxTrata-${{ needs.version.outputs.version }}-windows-x86_64-sm52-sm61.zip.sha256
           if-no-files-found: error
 
   publish:
