@@ -995,6 +995,7 @@ private:
     const float* had_sh_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    void* q4s_q8_scratch_ = nullptr;  // Q4S dp4a decode/verify: per-entry Q8_1 input and activation images
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     uint16_t* sh_bf16_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters

@@ -55,3 +55,53 @@ reference exists, with `q4_exact.py make-jobs --prompts tokenized.json` / `compa
 KL(BF16 || engine) over the BF16 top-128 plus one tail bucket; top-1 = argmax equal to the BF16 top-1; flip rate = among the 4659 of 5760 positions where BF16 p(top-1) >= 0.9, the
 share where the engine's top-1 differs (this denominator reproduces the owner's 0.03692, 0.00129 and 0.00043 exactly). Variants that cannot be settled without an engine
 run (top-5 direction, KL without the tail bucket, renormalised, reverse) are printed next to the headline so a lane can see which one matches the owner.
+
+## Quality baseline (q4_quality.py)
+
+`q4_quality.py` is the repeatable greedy baseline for the q4_lite Maxwell/Pascal
+route.  It runs the fixed prompts in `data/quality_prompts.json` (short greeting,
+28-token math proof, 492-token repeated-text prompt; thinking off) with
+`--deterministic --spec 2 --suffix-draft 0 --kv int8 --max-context 4096
+--prefill 512 --expert-cache auto --kv-grow --ple-io direct`, reads the engine's
+`STRATA_LOGITS_DUMP` stream, and records output token ids, digests, top-1/top-5
+logits and the raw logits digest.  The default engine path is the exact scalar
+Q4S activation path; `--fast` sets `STRATA_Q4S_Q8=1` for the opt-in lossy Q8_1
+path and is only for comparison.
+
+```
+python3 -I -B q4_quality.py run --exe /work/builds/strata-maxwell/q4lite-c7/strata \
+  --pack /work/models/Qwen4-35B-A3B-Strata/main/compact/pack \
+  --native /work/models/Qwen4-35B-A3B-Strata/main/compact/Compact.gguf \
+  --ple-gguf /work/models/Qwen4-35B-A3B-Strata/Qwen4-35B-A3B-PLE-Q4.gguf \
+  --profile /work/models/Qwen4-35B-A3B-Strata/main/compact/profile.bin \
+  --gpu 0 --out /tmp/q4-quality --label p4000-sm61-exact \
+  --check data/q4_quality_baseline.json
+```
+
+Use `--record FILE` to add/replace a label.  `selftest` checks the record parser
+and comparison without a GPU.  The committed baselines are `p4000-sm61-exact`
+(Z440 P4000, `--gpu 0`) and `m5000-sm52-exact` (Z440 M5000, `--gpu 2`), both with
+engine 0.1.87.  Exact-path logits are bit-identical across repeated runs on one
+card; the P4000 492-token dump matches the pre-Q8 `adf286320` binary byte for
+byte.  P4000 and M5000 exact streams differ after a few dozen tokens (FP32
+reduction order), so check the label for the card you ran on.
+
+Speculative decoding (`--draft dflash2 ...`) emits wider verify windows, so its
+dump contains rejected draft rows and repeated positions.  `--engine-arg ARG`
+passes extra engine flags (repeatable) and `--speculative` keeps the last
+(accepted) logits row for each emitted position and hashes those rows as the
+canonical T=1 stream, so the same exact baseline hashes apply.  On the Z440,
+P4000 and M5000 both pass all three prompts with DFlash2 (selq4 pack, English
+draft vocabulary, `--spec 6 --draft-conf 0.5 --vram-reserve-mib 256`):
+
+```
+python3 -I -B q4_quality.py run ... --check data/q4_quality_baseline.json \
+  --speculative \
+  --engine-arg=--spec --engine-arg=6 --engine-arg=--draft-conf --engine-arg=0.5 \
+  --engine-arg=--draft --engine-arg=dflash2 \
+  --engine-arg=--draft-model --engine-arg=/path/to/qwen4-35b-a3b-dflash2.q4_0-selq4.pack \
+  --engine-arg=--draft-fallback --engine-arg=none \
+  --engine-arg=--mtp-draft-vocab --engine-arg=/path/to/draft_vocab_en.bin \
+  --engine-arg=--draft-tap --engine-arg=block-input \
+  --engine-arg=--vram-reserve-mib --engine-arg=256
+```

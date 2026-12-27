@@ -1904,6 +1904,9 @@ struct Drive {
     std::vector<std::vector<uint16_t>> l3_routers;
     strata::core::FileExpertSource* l3_src = nullptr;
     const strata::core::ArenaExpertSource* l3_arena = nullptr;
+#if defined(STRATA_HAVE_Q4S)
+    strata::core::Q4sExpertSource* l3_q4s = nullptr;
+#endif
     int l3_top = 4;
 };
 
@@ -1959,6 +1962,13 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
         q.fmt = strata::kernels::cpu::expert_layout().fmt[(size_t) nl];
         strata::core::FileExpertSource* fsrc = t->l3_src;
         const strata::core::ArenaExpertSource* asrc = t->l3_arena;
+#if defined(STRATA_HAVE_Q4S)
+        if (t->l3_q4s != nullptr) {
+            strata::core::Q4sExpertSource* qsrc = t->l3_q4s;
+            q.q4s_hdr = [qsrc, nl](int e) { return qsrc->q4s_header(nl, e); };
+            q.q4s_body = [qsrc, nl](int e) { return qsrc->q4s_body_peek(nl, e); };
+        } else
+#endif
         if (fsrc != nullptr) q.blob = [fsrc, nl](int e) { return fsrc->resident_blob(nl, e); };
         else q.blob = [asrc, nl](int e) { return asrc->blob_at(nl, e); };
         t->d.pool->prefetch_next(q, x_f, t->d.host_res + (size_t) nl * (size_t) t->d.n_expert);
@@ -12838,17 +12848,25 @@ int main(int argc, char** argv) {
         size_t fb_pf = 0, tb_pf = 0;
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
         const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
-        const bool want_static = want_pf || (st_env != nullptr && std::atoi(st_env) != 0);
+        auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
+        auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
+#if defined(STRATA_HAVE_Q4S)
+        auto* qsrc = dynamic_cast<strata::core::Q4sExpertSource*>(srcp);
+#else
+        const void* qsrc = nullptr;
+#endif
+        // Q4S keeps the pool's one-batch DEP schedule (faster than static row slices) and prefetches into
+        // the shared L3 without pinning each worker to the rows it warmed.
+        const bool want_static = (st_env != nullptr && std::atoi(st_env) != 0) || (want_pf && qsrc == nullptr);
         if (want_static && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
             pool.set_static_slices(true);
             std::fprintf(stderr, "strata generate: expert pool: static row slices %s\n",
                          pool.static_slices() ? "on" : "off (the NUMA split, or one thread)");
         }
-        if (want_pf && pool.static_slices()) {
-            auto* fsrc = dynamic_cast<strata::core::FileExpertSource*>(srcp);
-            auto* asrc = dynamic_cast<strata::core::ArenaExpertSource*>(srcp);
+        if (want_pf && !o.no_pool && pool.workers() > 1 && (pool.static_slices() || qsrc != nullptr)) {
             std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
-            bool ok = (fsrc != nullptr || asrc != nullptr) && strata::kernels::cpu::cpu_avx2_ok() && stages.empty();
+            bool ok = (fsrc != nullptr || asrc != nullptr || qsrc != nullptr) &&
+                      strata::kernels::cpu::cpu_avx2_ok() && stages.empty();
             for (int64_t l = 0; l < g.n_layers && ok; ++l) {
                 const strata::core::WeightRef* w = wt.find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
                 ok = w != nullptr && w->kind == strata::core::WeightKind::Bf16InF32 &&
@@ -12861,12 +12879,15 @@ int main(int argc, char** argv) {
                 drive.l3_routers = std::move(routers);
                 drive.l3_src = fsrc;
                 drive.l3_arena = fsrc == nullptr ? asrc : nullptr;
+#if defined(STRATA_HAVE_Q4S)
+                drive.l3_q4s = qsrc;
+#endif
                 if (const char* v = std::getenv("STRATA_L3_PF_TOP")) drive.l3_top = std::max(1, std::min(16, std::atoi(v)));
                 std::fprintf(stderr, "strata generate: L3 prefetch on: the next layer's top %d non-resident experts, %lld MiB of routers in RAM\n",
                              drive.l3_top, (long long) (g.n_layers * g.n_expert * g.n_embd * 2 >> 20));
             } else {
                 (void) cudaGetLastError();
-                std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
+                std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy or Q4S source, AVX2, one GPU and BF16 routers)\n");
             }
         }
     }

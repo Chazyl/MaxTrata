@@ -272,6 +272,10 @@ public:
         int n_embd = 0, n_expert = 0, nt = 0, k = 0, top = 0;
         NativeFmt fmt;
         std::function<const uint8_t*(int)> blob;
+#if defined(STRATA_HAVE_Q4S)
+        std::function<const strata::core::Q4sBlobHeader*(int)> q4s_hdr;
+        std::function<const uint8_t*(int)> q4s_body;
+#endif
     };
     /// Publishes the prefetch and returns at once: every worker computes its share of the router's logits on `x`
     /// (nt x n_embd, copied), all of them pick the same `top` experts not in VRAM (`res_row[e] >= 0`) by their votes

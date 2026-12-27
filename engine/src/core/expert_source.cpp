@@ -7974,6 +7974,13 @@ const Q4sBlobHeader* Q4sExpertSource::q4s_header(int64_t layer, int64_t expert) 
     return &headers_[(size_t) layer * (size_t) n_expert_ + (size_t) expert];
 }
 
+const uint8_t* Q4sExpertSource::q4s_body_peek(int64_t layer, int64_t expert) const {
+    if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (tier_host_ != nullptr && tier_off_[idx] >= 0) return tier_host_ + (size_t) tier_off_[idx] + kQ4sHeaderBytes;
+    return sec4_base_ + body_off_[idx];
+}
+
 const uint8_t* Q4sExpertSource::q4s_body(int64_t layer, int64_t expert) {
     if (base_ == nullptr || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
     const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;

@@ -1520,6 +1520,7 @@ public:
 
     const Q4sBlobHeader* q4s_header(int64_t layer, int64_t expert) const override;
     const uint8_t* q4s_body(int64_t layer, int64_t expert) override;
+    const uint8_t* q4s_body_peek(int64_t layer, int64_t expert) const;
     int blob_parts(int64_t layer, int64_t expert, BlobPart* out) override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     const uint8_t* blob(int64_t layer, int64_t expert) override;

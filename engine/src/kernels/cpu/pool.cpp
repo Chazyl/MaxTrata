@@ -6,6 +6,9 @@
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "../../q4lite/q4_codec.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1756,7 +1759,12 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 }
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
-    if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
+#if defined(STRATA_HAVE_Q4S)
+    const bool has_q4s = static_cast<bool>(q.q4s_hdr) && static_cast<bool>(q.q4s_body);
+#else
+    const bool has_q4s = false;
+#endif
+    if ((!static_slices_ && !has_q4s) || q.router == nullptr || q.nt <= 0 || q.top <= 0 || (!q.blob && !has_q4s)) return;
     wait_parked("before a prefetch");
     pfq_ = q;
     pf_x_.assign(x, x + (size_t) q.nt * (size_t) q.n_embd);
@@ -1773,6 +1781,9 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
+#if defined(STRATA_HAVE_Q4S)
+    const bool has_q4s = static_cast<bool>(q.q4s_hdr) && static_cast<bool>(q.q4s_body);
+#endif
     auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
@@ -1871,6 +1882,22 @@ void ExpertPool::prefetch_task(int j) {
         return true;
     };
     for (int p = 0; p < np; ++p) {
+#if defined(STRATA_HAVE_Q4S)
+        if (has_q4s) {
+            const strata::core::Q4sBlobHeader* h = q.q4s_hdr(picks[p]);
+            const uint8_t* body = q.q4s_body(picks[p]);
+            if (h == nullptr || body == nullptr) continue;
+            const size_t sbb_gu = (size_t) strata::q4lite::sb_bytes(h->gu_code);
+            const size_t sbb_dn = (size_t) strata::q4lite::sb_bytes(h->dn_code);
+            if (sbb_gu == 0 || sbb_dn == 0) continue;
+            const size_t row_gu = (size_t) (f.n_embd >> 8) * sbb_gu;
+            const size_t row_dn = (size_t) (f.n_ff >> 8) * sbb_dn;
+            if (!touch(body + h->gu_off + (size_t) g0 * row_gu, (size_t) (g1 - g0) * row_gu)) break;
+            if (!touch(body + h->gu_off + (size_t) (f.n_ff + g0) * row_gu, (size_t) (g1 - g0) * row_gu)) break;
+            if (!touch(body + h->dn_off + (size_t) d0 * row_dn, (size_t) (d1 - d0) * row_dn)) break;
+            continue;
+        }
+#endif
         const uint8_t* b = q.blob(picks[p]);
         if (b == nullptr) continue;
         if (!touch(b + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;

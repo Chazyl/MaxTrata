@@ -1551,6 +1551,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
                 strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff)),
             q4s_any ? (uint64_t) strata::kernels::q4s_expert_scratch_bytes((int64_t) (T * K), g.n_ff) : 0ull));
+        q4s_q8_scratch_ = q4s_any ? b.take<uint8_t>(strata::kernels::q4s_expert_q8_scratch_bytes(
+                                     (int64_t) (T * K), (int) g.n_embd, (int) g.n_ff))
+                                 : nullptr;
 #else
         nat_xr_ = had_gu_any ? b.take<float>(T * N) : nullptr;
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
@@ -4324,15 +4327,52 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         // `vram`: the groups point into this GPU's expert slots - a layer STRATA_EXPERT_NIBBLE converted holds its
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
+#if defined(STRATA_HAVE_Q4S)
+        const auto q4s_code_mask = [&](int64_t layer) -> uint32_t {
+            if (!lay.sk) return 0;
+            uint32_t m = 0;
+            for (int64_t e = 0; e < lay.n_expert; ++e) {
+                const auto* qm = lay.q4s_meta_of(layer, e);
+                if (qm != nullptr) {
+                    m |= 1u << qm->gu_code;
+                    m |= 1u << qm->dn_code;
+                }
+            }
+            return m;
+        };
+#endif
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
                            bool vram) {
             if (lay.native) {
 #if defined(STRATA_HAVE_Q4S)
                 const auto& f = lay.fmt[(size_t) l];
                 if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
-                    strata::kernels::q4s_expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
-                                                        nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
-                                                        (int) f.n_embd, (int) f.n_ff, cs, gy);
+                    // Q8_1 activation quantization is lossy (near-tie greedy tokens differ from the scalar
+                    // float activation path). Keep exact default; STRATA_Q4S_Q8=1 opts into the faster path,
+                    // STRATA_Q4S_EXACT=1 keeps it off even if Q8 was also requested.
+                    static const bool q4s_q8 = [] {
+                        const char* exact = std::getenv("STRATA_Q4S_EXACT");
+                        if (exact != nullptr && exact[0] != '0') return false;
+                        const char* e = std::getenv("STRATA_Q4S_Q8");
+                        return e != nullptr && e[0] == '1';
+                    }();
+                    if (q4s_q8 && q4s_q8_scratch_ != nullptr && strata::kernels::q4s_expert_q8_scratch_bytes(
+                            cap, (int) f.n_embd, (int) f.n_ff) > 0) {
+                        strata::kernels::q4s_expert_grouped_q8(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                               nat_xr_ + (size_t) tb * N, hit_scratch_,
+                                                               q4s_q8_scratch_, dst_buf,
+                                                               (int) f.n_embd, (int) f.n_ff, cs, gy, (int) n);
+                    } else if (n == 1) {
+                        strata::kernels::q4s_expert_grouped_single(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                                   nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
+                                                                   (int) f.n_embd, (int) f.n_ff, cs, gy,
+                                                                   q4s_code_mask(l));
+                    } else {
+                        strata::kernels::q4s_expert_grouped_multi(gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                                  nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
+                                                                  (int) f.n_embd, (int) f.n_ff, cs, gy, (int) n,
+                                                                  q4s_code_mask(l));
+                    }
                 } else {
                     // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
 #if STRATA_EXPERT_NIBBLE_BUILT

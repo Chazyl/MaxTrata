@@ -1,6 +1,6 @@
 <h1 align="center">MaxTrata</h1>
 
-<p align="center"><b>Strata's Inkling 2 Mini engine for NVIDIA Maxwell 2nd-gen and Pascal GPUs (sm_52 + sm_61).</b><br>
+<p align="center"><b>Strata's Inkling 2 Mini and Qwen4-35B-A3B engine for NVIDIA Maxwell 2nd-gen and Pascal GPUs (sm_52 + sm_61).</b><br>
 Tuned for cards with no Tensor Cores and no hardware FP16 math; sm_52 uses bit-trick DP4A emulation and sm_61 uses native DP4A.</p>
 
 <p align="center">
@@ -23,15 +23,19 @@ and falls back to host memory when they do not all fit.
 
 | GPU target | Status | Models |
 |---|---|---|
-| NVIDIA Maxwell 2nd-gen `sm_52` (compiled `52-real;61-real` dual-arch fatbin) | **Supported** — Linux/Windows x86-64, CUDA 12.8/12.9; tested on M5000 + M2000 | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B — upcoming** |
+| NVIDIA Maxwell 2nd-gen `sm_52` (compiled `52-real;61-real` dual-arch fatbin) | **Supported** — Linux/Windows x86-64, CUDA 12.8/12.9; tested on M5000 + M2000 | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4 smoke validated) |
 | NVIDIA Maxwell `sm_50` / `sm_53` | Not supported | — |
-| NVIDIA Pascal `sm_61` (P4000/P40/P4/GTX 10-series) | **Supported** — same dual-arch fatbin; tested on Quadro P4000 (single and mixed with sm_52 cards) | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B — upcoming** |
+| NVIDIA Pascal `sm_61` (P4000/P40/P4/GTX 10-series) | **Supported** — same dual-arch fatbin; tested on Quadro P4000 (single and mixed with sm_52 cards) | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4 smoke validated) |
 | Other Strata models or backends | Not supported by MaxTrata | Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, NemoChonk, etc.; desktop app, AMD/SYCL/Metal and vision are not claimed |
 
-Only the **Inkling 2 Mini SQ-10** pack is physically tested here; other Inkling
-tiers are not claimed. **Qwen4-35B-A3B is planned for both `sm_52` and `sm_61`**
-but is not supported or validated yet. MaxTrata ports the Inkling 2 Mini kernel
-families, not the full Strata product.
+Only the **Inkling 2 Mini SQ-10** pack is fully benchmarked here; other Inkling
+tiers are not claimed. **Qwen4-35B-A3B** has quality-exact validation on both
+`sm_52` and `sm_61` with the main `strata` engine: the Compact `.strata` pack
+plus PLE-Q4, no-draft, the model-card MTP sidecar and DFlash2 all pass the
+fixed-prompt token+logit baseline (`docs/QWEN4_35B.md`, section 16). Balanced,
+Ultra and long context are not validated yet. MaxTrata ports the Inkling 2 Mini kernel
+families and enables the main Qwen4 `q4_lite` route, not the full Strata
+product.
 
 MaxTrata is independent of Strata and Basalt. It keeps Strata's MIT licence and
 gratefully builds on Strata's engine and pack format. The README layout takes
@@ -283,15 +287,19 @@ regression gate. Same-CC and mixed sm_52/sm_61 measurement details are in
 - `--spec-check 32` still reports the pre-existing `DIFFERS` result from hybrid
   nondeterminism; speculative-vs-plain tokens matched in the checked runs.
 - FP8 K/V is opt-in and lossy; `--kv auto` stays FP16 by default.
-- Only Inkling 2 Mini SQ-10 is measured here. Qwen4-35B-A3B is upcoming for
-  `sm_52` and `sm_61`; other models, backends, vision, batched/multi-slot
-  serving and contexts beyond the documented measurements are not claimed.
+- Inkling 2 Mini SQ-10 is fully measured here. Qwen4-35B-A3B Compact + PLE-Q4
+  is quality-exact tested on P4000 (`sm_61`) and M5000 (`sm_52`) for no-draft,
+  the model-card MTP sidecar and DFlash2 (single-card exact decode/quality,
+  with a 3-GPU layer-split smoke); DFlash2 remains the faster opt-in on
+  math/long prompts, MTP is exact and slightly faster only on short greetings.
+  Balanced/Ultra, vision, long contexts, batched/multi-slot serving and other
+  prompts/quality are not claimed.
 
 ## Limits and roadmap
 
 - **Current focus:** correctness and throughput of Inkling 2 Mini on Maxwell
   `sm_52` and Pascal `sm_61`, especially 16K-context prefill and decode.
-- **Next model:** Qwen4-35B-A3B support for both `sm_52` and `sm_61`.
+- **Next model:** wider Qwen4-35B-A3B validation on `sm_52` and `sm_61` (Balanced/Ultra packs, longer context and more prompts; Compact exact baseline, MTP and DFlash2 are now validated).
 - **Future work under consideration:** reusable prefix/block K/V caching,
   CPU-assisted hybrid prefill, bitwise FP8-to-FP32 dequantization, and wider
   batched serving. These are not implemented yet.

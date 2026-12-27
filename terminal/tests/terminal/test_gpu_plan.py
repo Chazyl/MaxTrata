@@ -321,6 +321,10 @@ class CpuPrefillPlanTests(unittest.TestCase):
         p5 = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu=[m5])
         self.assertTrue(p5["enabled"])
         self.assertGreaterEqual(p5["expected_gain_pct"], gpu_plan.CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
+        p4 = {"cc": 61, "sm_count": 14, "clock_mhz": 1480.0, "cuda_cores": 1792, "bandwidth_gbps": 243.33}
+        p40 = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu=[p4])
+        self.assertFalse(p40["enabled"])
+        self.assertLess(p40["expected_gain_pct"], gpu_plan.CPU_PREFILL_MIN_EXPECTED_GAIN_PCT)
         p2 = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu=[m2])
         self.assertTrue(p2["enabled"])
         pls = gpu_plan.cpu_prefill_plan(self.z440_cpu(), self.host_residency(), gpu={"layer_split": True,

@@ -16,6 +16,11 @@ bool q4s_init(int device = -1);
 /// [gu_scratch: cap_entries * 2 * n_ff floats (256-B aligned) | act_scratch: cap_entries * n_ff floats (256-B aligned)].
 size_t q4s_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff) noexcept;
 
+/// Scratch bytes for the dp4a (Q8_1) decode/verify path: per entry one Q8_1 image of the input
+/// (`n_embd / 64` blocks) plus one of the activation (`n_ff / 64` blocks).  0 when unsupported
+/// (n_embd / n_ff not multiples of 128).
+size_t q4s_expert_q8_scratch_bytes(int64_t cap_entries, int n_embd, int n_ff) noexcept;
+
 /// y = FWHT128(x) per 128-float block, for M rows of K floats (K % 128 == 0).
 /// In-place (x == y) is safe. 0-ULP bit-identical to strata::q4lite::cpu::fwht128.
 void q4s_fwht128(const float* x, float* y, int M, int K, void* stream);
@@ -38,11 +43,35 @@ void q4s_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_st
                         const float* xr_f32, float* gu_scratch, float* act_scratch, float* out_f32,
                         int n_embd, int n_ff, void* stream, int64_t grid_groups = 0);
 
+/// T=1 exact decode path: one entry per group, two rows per warp share the activation loads.
+/// Bit-identical to `q4s_expert_grouped` (same per-row fmaf order).
+void q4s_expert_grouped_single(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups_dev,
+                               const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                               const float* xr_f32, void* scratch, float* out_f32,
+                               int n_embd, int n_ff, void* stream, int64_t grid_groups = 0, uint32_t code_mask = 0);
+
+/// T>1 exact verify path: two rows per warp and up to 4 entries per group share each decoded
+/// weight block (chunks of 2 for 2-row windows, 4 otherwise); bit-identical to `q4s_expert_grouped`.
+void q4s_expert_grouped_multi(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups_dev,
+                              const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                              const float* xr_f32, void* scratch, float* out_f32,
+                              int n_embd, int n_ff, void* stream, int64_t grid_groups = 0, int n_tok = 0,
+                              uint32_t code_mask = 0);
+
 /// Convenience overload taking a single `scratch` buffer sized by `q4s_expert_scratch_bytes(cap_entries, n_ff)`.
 void q4s_expert_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups_dev,
                         const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                         const float* xr_f32, void* scratch, float* out_f32,
                         int n_embd, int n_ff, void* stream, int64_t grid_groups = 0);
+
+/// Decode / Verify grouped Q4S with Q8_1 activations and dp4a weights (native on sm_61+, vmad
+/// emulation on sm_52): the same S_K unpack, scales and combine as `q4s_expert_grouped`, with the
+/// rotated activation quantized once per entry.  `scratch` is sized by `q4s_expert_scratch_bytes`,
+/// `q8_scratch` by `q4s_expert_q8_scratch_bytes`; falls back to the exact path when Q8 is unavailable.
+void q4s_expert_grouped_q8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups_dev,
+                           const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
+                           const float* xr_f32, void* scratch, void* q8_scratch, float* out_f32,
+                           int n_embd, int n_ff, void* stream, int64_t grid_groups = 0, int n_tok = 0);
 
 /// Prepare FWHT-rotated input `xr_f32` [n_tok, n_embd] for Tensor-Core prefill (call once per layer
 /// before a sequence of `q4s_prefill_grouped(..., prep_x = false)` calls on the same layer's groups).

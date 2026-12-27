@@ -16,10 +16,11 @@ inline constexpr double kInkCpuPrefillMinBandwidthGbps = 4.0;
 inline constexpr uint64_t kInkCpuPrefillMinRamBytes = 1ull << 30;          // headroom for pinned x/y staging
 inline constexpr uint64_t kInkCpuPrefillMinHostExpertBytes = 64ull << 20;  // below this the gain cannot pay for the copies
 inline constexpr double kInkCpuPrefillMinHostExpertShare = 0.01;           // >= 1% of the expert bytes must be off the GPUs
-inline constexpr double kInkCpuPrefillMinExpectedGainPct = 1.75;
+inline constexpr double kInkCpuPrefillMinExpectedGainPct = 2.5;
 // Hardware-agnostic GPU work/balance constants for the expected-gain model. Calibrated on the Z440 rig
-// (M5000 + 2x M2000, AVX2 Xeon): single M5000/M2000 and 2xM2000 host spill enable;
-// 3-GPU and mixed M5000+M2000 host spill stay off (the CPU share saturates).
+// (M5000 + 2x M2000 + P4000, AVX2 Xeon): single M5000/M2000 and 2xM2000 host spill enable;
+// 3-GPU and mixed M5000+M2000 host spill stay off (the CPU share saturates), and a single fast P4000
+// (higher gpu_capacity) stays off too: measured prefill 162 ppts on vs 183 off at 1024, decode neutral.
 // gpu_capacity is sqrt(compute_gflops * bandwidth_gbps / 100) summed over the lanes that process host experts.
 inline constexpr double kInkCpuPrefillRefGpuCapacity = 2.12;   // single 2k-core ~1 GHz ~200 GB/s class lane
 inline constexpr double kInkCpuPrefillDefaultGpuCapacity = 4.0; // unknown GPU: conservative (Z440 3-GPU class)

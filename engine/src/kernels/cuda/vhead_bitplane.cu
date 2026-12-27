@@ -473,8 +473,12 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
         d_best[t] = 0ull;
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+    __shared__ float s_grp[kRhoGroups];
+#else
     __shared__ double s_grp[kRhoGroups];
-    if (tid < kRhoGroups) s_grp[tid] = 0.0;
+#endif
+    if (tid < kRhoGroups) s_grp[tid] = 0;
     __syncthreads();
 
     for (int b = tid; b < nb32; b += blockDim.x) {
@@ -489,14 +493,18 @@ __global__ void vhead_prep_kernel(const Q81Block* __restrict__ xq, int n_in, int
         }
         x_sum[(size_t) t * nb32 + b] = (float) s * dx;
         const int grp = b / bpg;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 600
+        atomicAdd(&s_grp[grp], (float) dx * (float) dx * (float) q_sq);
+#else
         atomicAdd(&s_grp[grp], (double) dx * (double) dx * (double) q_sq);
+#endif
     }
     __syncthreads();
     if (tid == 0) {
         double tot = 0.0;
 #pragma unroll
         for (int g = 0; g < kRhoGroups; ++g) {
-            tot += s_grp[g];
+            tot += (double) s_grp[g];
             x_norm_sb[(size_t) t * kRhoGroups + g] = (float) sqrt(s_grp[g]);
         }
         x_norm[t] = (float) sqrt(tot);

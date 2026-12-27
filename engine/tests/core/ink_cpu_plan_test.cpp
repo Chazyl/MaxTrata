@@ -113,6 +113,16 @@ int main() {
         gls.layer_split = true;
         InkCpuPrefillPlan pls = ink_plan_cpu_prefill(z440(), host_experts(), gls);
         assert(pls.eligible && pls.enabled);
+
+        // Single fast P4000 (14 SMs, 1480 MHz, 243 GB/s): the expected gain stays below the gate
+        // (measured prefill 162 ppts on vs 183 off at 1024, decode neutral).
+        InkGpuPrefillInfo gp4;
+        gp4.gpu_count = 1;
+        gp4.compute_gflops = 1.792 * 1.480;
+        gp4.bandwidth_gbps = 243.33;
+        InkCpuPrefillPlan pp4 = ink_plan_cpu_prefill(z440(), host_experts(), gp4);
+        assert(pp4.residency_ok && pp4.cpu_ok && pp4.ram_ok && !pp4.gain_ok && !pp4.enabled);
+        assert(pp4.expected_gain_pct < kInkCpuPrefillMinExpectedGainPct);
         InkGpuPrefillInfo gep;
         gep.gpu_count = 2;
         gep.compute_gflops = 2.0 * 0.8928;

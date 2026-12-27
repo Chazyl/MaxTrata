@@ -1,9 +1,11 @@
 # Agent deployment and sm_52 / sm_61 tuning guide
 
 This is the fast path for an agent deploying MaxTrata on NVIDIA Maxwell
-2nd-gen (`sm_52`) and Pascal (`sm_61`) GPUs. **Supported model today:** Inkling 2
-Mini (`SQ-10` `.strata` pack validated) only. **Upcoming:** Qwen4-35B-A3B is
-planned for both `sm_52` and `sm_61` (not supported or validated yet). MaxTrata
+2nd-gen (`sm_52`) and Pascal (`sm_61`) GPUs. **Supported models today:**
+Inkling 2 Mini (`SQ-10` `.strata` pack validated) and Qwen4-35B-A3B
+(Compact `.strata` + PLE-Q4 first smoke validated on the main `strata` engine;
+see section 8). Inkling 2 Mini runs on the `strata-inkling` engine; Qwen4 runs
+on the main `strata` engine built with `-DSTRATA_GEOMETRY=q4_lite`. MaxTrata
 ports Strata's `strata-inkling` Inkling 2 Mini kernel families to a dual-arch
 `sm_52 + sm_61` fatbin; `sm_52` remains the regression gate and `sm_61` adds
 native `__dp4a` (SASS `IDP.4A.S8.S8`). It complements the project
@@ -143,8 +145,9 @@ export STRATA_INK_HEAD_SCREEN=1     # screened head path
 |---|---|
 | 1 (P4000 8 GB) | `--gpu 0 --draft off` — SQ-10 spills experts to host; single-GPU draft-on hits the pre-existing CUDA 901 graph-capture error |
 | 1 (M5000 8 GB) | `--gpu 1 --draft off` — same single-GPU host spill / draft-on caveat |
-| 2 same-CC sm_52 (M5000 + M2000) | `--gpus 1,2 --ep-split 0.28` (or omit `--ep-split`); EP, draft-on works and is faster |
-| 2 mixed (P4000 + M5000) | `--gpus 0,1` or `--gpus 1,0` — planner picks all-VRAM-expert **mixed EP** across pinned-host transport; 37.6 / 36.5 tok/s fresh. At 4K all global K/V is in VRAM; at 16K the first 5,120 positions stay in VRAM and the tail maps to host |
+| 2 same-CC sm_52 (M5000 + M2000) | `--gpus 1,2` (omit `--ep-split`) — EP; at ≤8K the old placement stays, at 16K the two-card KV-window fallback reserves an 8,192-token VRAM window with a small host-expert tail; draft-on works and is faster |
+| 2 mixed (P4000 + M5000) | `--gpus 0,1` or `--gpus 1,0` — planner picks all-VRAM-expert **mixed EP** across pinned-host transport; 37.6 / 36.5 tok/s fresh. The 16K-token global K/V window keeps all global K/V in VRAM up to 16K tokens at 16K context and through 16K positions at 32K context |
+| 2 mixed (P4000 + M2000) | `--gpus 0,2` — at 16K the same two-card EP window fallback now beats layer split (1024 183.0 ppts / 29.08 tok/s, 2630 173.7 / 29.59, 7848 171.8 ppts); below 16K the planner keeps EP when it fits |
 | 3 mixed (P4000 + M5000 + M2000) | `--gpus 0,1,2` — mixed EP, all-VRAM experts and KV; 38.7 tok/s fresh, 287.3 ppts / 38.1 tok/s at 2630 |
 | 3+ | Omit `--ep-split` and let the hardware planner choose; it picks cost-weighted EP for any supported sm_52/sm_61 mix that fits, and falls back to layer split when it does not. Explicit `--ep-split 0.28` keeps the legacy placement and old digests |
 
@@ -195,15 +198,37 @@ this hardware.
   per byte than an M2000 on this rig, so the planner weights placement.
 - **Mixed pairs now run EP by default.** P2P is still 0 on the tested rig, so
   mixed EP uses pinned-host pair transport. Two-card `0,1` reserves the unembed
-  screen and a 4K-token global K/V window on the primary card when the peer can
-  still hold every expert: at 4K all global K/V is in VRAM, and at 16K the
-  first 5,120 positions stay in VRAM (the 11,264-position tail, 352 MiB, maps
-  to host), so 1024/2630/4096 prompts decode from VRAM. Cooled `--ctx 16384`,
-  draft off measured `0,1` 1024 270.0 ppts / 37.85 tok/s, 2630 263.1 ppts /
-  38.15 tok/s, 4096 prompt 267.3 ppts / 37.5 tok/s and 7848 prefill 258.3 ppts
-  (digest `9b15fed64ef16980`). `--kv-offload off` no longer clamps `0,1` to 256
-  tokens (a 16K startup auto-sizes to about 12.5K). `--gpu-probe` shows the P2P
-  matrix.
+  screen and the largest global K/V window up to `min(max_ctx, 16384)` that
+  still leaves every expert resident on the main and peer cards plus a 64 MiB
+  margin. At 16K/32K context that is the full 16K window (about 146 experts
+  move from the P4000 to the M5000, 1,355 + 1,717): at 16K context all global
+  K/V is in VRAM; at 32K context it grows on demand through 16K tokens and
+  only maps the remaining tail to host if growth beyond the window does not fit. Cooled interleaved
+  same-build, draft off: `--ctx 16384` `0,1` 1024 GEN32 299.7 ppts / 38.87
+  tok/s, 2630 GEN32 288.7 ppts / 38.62 tok/s (300.2 / 38.79 before the window
+  change), 4096 GEN1 prefill 296.1 ppts (306.2 before), 7848 GEN1 prefill
+  284.9 ppts (291.5 before, digest `9b15fed64ef16980`) and 7848 GEN16 decode
+  38.74 tok/s (25.95 before). `--ctx 32768` 16380 GEN16 measured 270.7 ppts /
+  36.23 tok/s against 260.3 / 12.19 before (digest `ca9b90d9c5b783b1`). The
+  expert shift costs ~2-4% prefill on short/medium prompts; a full 32K window
+  was slower (259.5 ppts / 35.98 tok/s at 16380) so 16K caps it. `--kv-offload
+  off` no longer clamps `0,1` to 256 tokens (a 16K startup auto-sizes to about
+  12.5K). `--gpu-probe` shows the P2P matrix.
+- **Tight two-card pairs now fit EP with a bounded K/V window and a small host tail.**
+  At `--ctx 16384` the full-context planner budget for `1,2`/`0,2` is 7.78/7.77 GiB
+  against 8.01 GiB of experts (about 242 MiB short after the 441 MiB unembed screen
+  and the 1,428 MiB main reserve). When full context does not fit, the planner keeps
+  EP if an 8,192-token global K/V window (288 MiB) plus at most 10% of expert bytes
+  on host fits; placement reserves the window on the primary card, keeps ~279/286
+  cold experts (outer loop layers 0-6 and 18-23; ~723/738 MiB) in pinned host RAM,
+  and disables the adaptive tier swaps. `1,2` leaves 701 MiB free after the runner
+  and `0,2` 447 MiB (draft off). Measured cooled `--ctx 16384`, draft off, env
+  `STRATA_INK_Q8ROW_F32=1 STRATA_INK_HEAD_SCREEN=1`: `1,2` 1024 GEN32 165.8 ppts /
+  26.24 tok/s, 2630 GEN32 157.9 ppts / 26.47 tok/s, 7848 GEN1 prefill 154.4 ppts
+  (layer split 131.5-134.7 / 22.2 tok/s, 128.3-129.2 / 18.9-19.0 tok/s, 125.2-125.3
+  ppts); `0,2` 1024 183.0 / 29.08 tok/s, 2630 173.7 / 29.59 tok/s, 7848 171.8 ppts
+  (layer split 182.8 / 24.41 tok/s, 168.3 / 20.51 tok/s, 162.1 ppts). At ≤8K and on
+  three cards the planner output is unchanged (0,1,2 2630 285.2 ppts / 38.07 tok/s).
 - **Long prompts or multi-slot serve:** on 3 Maxwell GPUs with a long context or 4+ serve slots, try
   `STRATA_INK_HOTSWAP=auto` (or `=1`; opt-in, 3-GPU all-VRAM path). If token output changes
   compared with a strict baseline, that is expected from placement/summation
@@ -268,23 +293,32 @@ section 1; P4000 ran up to 71 C at 1695-1708 MHz and M5000 up to 70 C at
 | P4000 + M5000 (`--gpus 0,1`, mixed EP) | fresh GEN32 / 1024 / 2630, draft off | 37.6 tok/s; 273.0 / 259.4 ppts; decode 31.8 / 25.3 tok/s |
 | P4000 + M5000 (`--gpus 0,1`, mixed EP) | 7848 tok, GEN1, ctx 16K | 32.11 s (244.4 ppts) |
 | P4000 + M5000 (`--gpus 0,1`, mixed EP, two-card K/V reserve) | 1024 / 2630 / 4096 prompt, GEN32; 7848 GEN1, ctx 16K | 270.0 / 263.1 / 267.3 ppts; decode 37.85 / 38.15 / 37.5 tok/s; 7848 258.3 ppts (digest `9b15fed64ef16980`) |
+| P4000 + M5000 (`--gpus 0,1`, mixed EP, adaptive 16K K/V window) | 1024 / 2630 GEN32, 4096/7848 GEN1, ctx 16K; 16380 GEN16, ctx 32K | 299.7 / 288.7 ppts; 4096 296.1 ppts; 7848 prefill 284.9 ppts (digest `9b15fed64ef16980`), decode 38.74 tok/s; 16380 @32K 270.7 ppts / 36.23 tok/s (digest `ca9b90d9c5b783b1`) |
 | P4000 + M5000 (`--gpus 0,1`, mixed EP) | lookup prompt, GEN32, draft on | 80.4 tok/s, `acc=22/22`; `--gpus 1,0`: 72.8 tok/s |
 | P4000 + M5000 (`--gpus 1,0`, mixed EP) | fresh 36 tok, GEN32, draft off | 36.5 tok/s |
 | P4000 + M5000 + M2000 (`--gpus 0,1,2`, mixed EP) | fresh / 2630 / lookup | 38.7 tok/s; 287.3 ppts / 38.1 tok/s; 84.9 tok/s (`acc=22/22`) |
+| M5000 + M2000 (`--gpus 1,2`, two-card K/V window fallback, 279 host experts) | 1024 / 2630 GEN32, 7848 GEN1, ctx 16K | 165.8 / 157.9 ppts; decode 26.24 / 26.47 tok/s; 7848 prefill 154.4 ppts (LS baseline 131.5-134.7 / 128.3-129.2 ppts, 22.17 / 18.92 tok/s, 125.2-125.3) |
+| P4000 + M2000 (`--gpus 0,2`, two-card K/V window fallback, 286 host experts) | 1024 / 2630 GEN32, 7848 GEN1, ctx 16K | 183.0 / 173.7 ppts; decode 29.08 / 29.59 tok/s; 7848 prefill 171.8 ppts (LS baseline 182.8 / 168.3 ppts, 24.41 / 20.51 tok/s, 162.1) |
 | P4000 + M5000 (`--gpus 0,1`, explicit LS) | fresh / 1024 / 2630 / 7848 | 31.9 tok/s; 202.6 ppts; 193.8 ppts/31.8 tok/s; 189.8 ppts |
 | mixed LS `--gpus 1,0` / `0,1,2` (explicit) | fresh 36 tok, GEN32, draft off | 34.6 / 29.9 tok/s (old baseline 34.5 / 30.4) |
 
 Mixed EP `0,1` and `0,1,2` had 0 host experts and 0 raw p2p; plan weights were
-`1.0/1.2` and `1.0/1.2/3.0`. The two-card K/V reserve keeps all global K/V in
-VRAM at 4K and the first 5,120 positions at 16K (352 MiB host tail for the
-rest); `--kv-offload off` auto-sizes a 16K startup to about 12.5K tokens.
+`1.0/1.2` and `1.0/1.2/3.0`. The adaptive two-card K/V window keeps all global
+K/V in VRAM up to 16K tokens (at 16K context host K/V is 0; at 32K context it grows on demand through the
+16K-token window and only maps the tail to host if growth beyond it does not fit);
+`--kv-offload off` auto-sizes a 16K startup to about 12.5K tokens. The ~146
+experts moved to the peer cost ~2-4% prefill on 1024-7848 prompts while long
+decode gains ~197% at 16380 @32K.
 Three-card mixed EP keeps K/V in VRAM. Lookup output hash (FNV-1a-64) was
 `20a8dce43041063e` across sm_52 EP and all three mixed EP orders.
 
-`--spec-check 32` was identical (speculative vs plain) on sm_52 EP (`1,2`),
+`--spec-check 32` was identical (speculative vs plain) on the old all-VRAM sm_52 EP (`1,2`),
 mixed LS (`0,1`) and mixed EP (`0,1,2`); mixed EP `0,1` flipped at token 28 in
 one run (plain 168294, speculative 183417), the pre-existing mixed-config
-near-tie. Plain B=1 twice had identical tokens; `DIFFERS` still comes from
+near-tie. The new 16K `1,2` two-card window fallback has host experts: plain B=1
+twice stayed deterministic (identical tokens and logits hashes) but speculative
+vs plain differed at token 30 (plain 155425, speculative 167124), the
+hybrid/CPU-lane rounding caveat; no crash or OOM. `DIFFERS` still comes from
 M=2..8 window rounding. Single-GPU `--draft on` and `--spec-check 32` hit the
 pre-existing CUDA 901 graph-capture error on both sm_52 and sm_61, so prompt
 lookup and spec-check are validated on 2+ GPUs.
@@ -315,3 +349,172 @@ warranted yet**. Hardware performance counters were unavailable
 (`ncu` ERR_NVGPUCTRPERM, `nvprof` internal error 4211), so throughput is
 derived from SASS and wall phases. Remaining bottlenecks are the host CPU
 lane for cold experts and head pass1, not int8 dot ALU.
+
+
+## 8. Qwen4-35B-A3B on the main `strata` engine
+
+Qwen4-35B-A3B is the `qwen4exp` shape at `q4_lite`. Build the main `strata`
+target with the q4_lite geometry, the Maxwell/Pascal gates and both arches:
+
+```sh
+cmake -S engine -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
+  -DSTRATA_EXPERIMENTAL_SM60=ON -DSTRATA_INK_MAXWELL=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="52-real;61-real" \
+  -DSTRATA_INK_CUDA_ARCHS="52-real;61-real" \
+  -DSTRATA_GEOMETRY=q4_lite
+cmake --build build-q4lite --target strata -j"$(nproc)"
+./build-q4lite/strata --version
+```
+
+`STRATA_EXPERIMENTAL_SM60=ON` selects the Pascal/Maxwell fallback kernels
+(including the FP32 dense GEMM path); `STRATA_INK_MAXWELL=ON` adds the real-only
+Maxwell/Pascal arch checks and admits sm_52 in the main engine. The resulting
+fatbin has `sm_52` and `sm_61` cubins only, no PTX, and passes
+`tools/check_maxwell_binary.py --binary build-q4lite/strata`.
+
+Prepare the Compact pack for the main route (one time; needs Python 3 with
+numpy, zstandard, regex, pyyaml):
+
+```sh
+D=/work/models/Qwen4-35B-A3B-Strata/main/compact
+M=/work/models/Qwen4-35B-A3B-Strata
+mkdir -p $D/hf/tokenizer-compat $D/pack
+cp $M/tokenizer/{tokenizer.json,tokenizer_config.json,chat_template.jinja} $D/hf/tokenizer-compat/
+cp $M/tokenizer/generation_config.json $D/hf/
+cd terminal/tools
+Q4S_ROT=0 python3 qwen4_strata_to_gguf.py --strata $M/Qwen4-35B-A3B-Compact.strata \
+  --hf-dir $D/hf --ple-gguf $M/Qwen4-35B-A3B-PLE-Q4.gguf --out $D/Compact.gguf
+python3 iq_pack.py --gguf $D/Compact.gguf --out $D/pack --compat-bf16
+python3 qwen4_strata_pack_fix.py $D/pack --q4s --strata $M/Qwen4-35B-A3B-Compact.strata
+cp ../data/qwen4_strp_ranks.bin $D/profile.bin
+```
+
+Run one request (`--gpu` is a comma list in PCI order; the Z440 PCI order is
+0 P4000, 1 M2000, 2 M5000):
+
+```sh
+./build-q4lite/strata --pack $D/pack --native $D/Compact.gguf \
+  --native-dense-gguf $D/Compact.gguf --ple-gguf $M/Qwen4-35B-A3B-PLE-Q4.gguf \
+  --expert-profile $D/profile.bin --gpu 0 --ple-io direct --expert-cache auto \
+  --kv-grow --prefill 512 --kv int8 --max-context 4096 --spec 2 \
+  --tokens-file /tmp/ids.txt --max-new 24
+```
+
+For all three cards use `--gpu 0,1,2 --layer-split auto --serve` and send
+`GEN <max_new> <ids>` on stdin. `--layer-split` requires `--serve` and an
+`--expert-profile`.
+
+Smoke results (Qwen4-35B-A3B Compact `.strata` + PLE-Q4, 2026-12-26, Z440,
+CUDA 12.8, engine 0.1.87, `--kv int8`, `--expert-cache auto`, greedy):
+
+| Config | Plan | Expert cache | 492-token prompt | 16-token decode |
+|---|---|---|---:|---:|
+| P4000 only (`--gpu 0`) | 4960 slots auto -> 4145 used | 4.59 GiB free at start | 156.6 tok/s | 23.3 tok/s |
+| M5000 only (`--gpu 2`) | 5690 slots auto -> 4959 used | 5.16 GiB free at start | 124.3 tok/s | 19.2 tok/s |
+| 3-GPU layer split (`--gpu 0,1,2`) | layers 0-18 / 19-22 / 23-39, 100% experts resident | 4864 + 1024 + 4352 slots | 126.1 tok/s | 19.0 tok/s |
+
+Answers were coherent on all three (`thinking` then a short reply); the short
+24-token prompt gave `Hello! How can I help you today?` on both single cards.
+**Quality parity:** the default Q4S decode/verify path is the exact scalar
+float-activation kernel.  `STRATA_Q4S_Q8=1` opts into the faster (lossy) Q8_1
+activation + dp4a path; `STRATA_Q4S_EXACT=1` forces it off even if Q8 is set.
+On the 492-token prompt (`--deterministic --spec 2 --suffix-draft 0`), P4000
+decode is 27.84 tok/s exact before the T=1 exact single-entry kernel (two rows
+per warp share the activation loads, same per-row fmaf order) and 32.16 tok/s
+with it vs 32.50-32.60 tok/s opt-in fast; the fast path's first logits differ by
+up to 0.385 and its greedy stream first flips at token 31 (0-based 30) while
+the exact path matches pre-Q8 `adf286320` logits byte for byte.  M5000 exact
+long_492 is 27.19 tok/s (was 23.04) and the 3-GPU layer split measured
+30.2 tok/s decode 64 (was 19.0 on the earlier 16-token smoke; P4000+M5000
+`--gpu 0,2` 33.6 tok/s).  All three fixed prompts pass `q4_quality.py --check`
+on P4000 and M5000 with the stored logits digests.  Re-run
+`engine/tests/qwen4/q4_quality.py` (fixed prompts + logits digest baseline in
+`data/q4_quality_baseline.json`) before any expert-kernel speed change; see
+docs/QWEN4_35B.md section 16.
+Caveats: Compact only (Balanced/Ultra untested), no vision, no long-context
+grid; the 3-GPU split is not faster on this tiny prompt
+because the stage hand-offs use host memory (P2P is 0). On this rig the M2000
+is CUDA 1 and the M5000 is CUDA 2 in PCI order (check names with
+`nvidia-smi --query-gpu=index,name --format=csv` before choosing `--gpu`).
+The P4000/M5000-only runs use the host page cache for the 8.00 GiB `.strata`
+expert bodies and the CPU pool for misses; that is expected on cards with 8 GB.
+
+**DFlash2 (opt-in) on Maxwell/Pascal.** The main q4_lite `strata` binary
+already has the Qwen4 DFlash2 route compiled; sm_52/sm_61 use the existing
+FP32 attention, FP32 KV ring and `STRATA_DP4A` GEMM fallbacks (no sm_75 gate on
+this route), and `check_maxwell_binary.py` still passes.  The pack is
+`/work/models/Qwen4-35B-A3B-Strata/dflash2/qwen4-35b-a3b-dflash2.q4_0-selq4.pack`
+(222,655,488 B, SHA-256 `5998c27230a728413d0011a3f9522ea9f856b1ccd8d7f078c4a3335b62ff008b`)
+with the shipped English subset `terminal/data/draft_vocab_en.bin` (162,100 B,
+SHA-256 `369151522226a5edaa5f12cfd1e2ae7db8f4fbdbd222f3dcf327dced9597fb25`);
+add `--draft dflash2
+--draft-model PACK --draft-fallback none --draft-tap block-input
+--mtp-draft-vocab FILE --spec 6 --draft-conf 0.5 --vram-reserve-mib 256` to the
+single-card command above.  Tokens and logits at emitted positions pass the
+exact `q4_quality.py --check` baselines on P4000 and M5000 with
+`--speculative`; an exact multi-entry Q4S verify kernel (two rows per warp,
+up to 4 entries sharing each decoded weight block, same per-row fmaf order)
+improved 128-token DFlash2 decode on P4000 (`--gpu 0`) to 45.0 / 46.6 / 36.5
+tok/s on `long_492` / `math_odd_sum` / `short_greeting` and on M5000
+(`--gpu 2`) to 37.0 / 38.3 / 30.8 tok/s, with no-draft unchanged (34.3 / 32.7 /
+34.7 and 29.4 / 28.5 / 29.5 tok/s); acceptance and draft time are unchanged.  A 3-GPU layer split changes the
+automatic split placement (20,25 vs 19,23; force the same split for identical
+tokens) and measured 32.8 vs 33.6 tok/s because the wider windows cross the
+host hand-offs.  The remaining gap to 70 tok/s is the exact verify round cost
+(dense/attention/head plus the CPU pool misses and remaining Q4S GEMV) on the
+8 GB cards; details, hashes and blockers are in
+[QWEN4_35B.md section 16](docs/QWEN4_35B.md#16-maxwell--pascal-sm_52--sm_61-main-engine-smoke).
+The exact Q4S kernels also dispatch per layer through a code mask (masks
+`0x92`/`0x9A` on Compact, all-code fallback) and the Q4S CPU pool uses the
+read-only next-layer L3 prefetch while keeping the DEP schedule.  Quality
+stays byte-identical on both cards; 128-token DFlash2 decode improved to
+45.5 / 47.7 / 37.2 tok/s on P4000 (`long_492` / `math_odd_sum` /
+`short_greeting`) and 37.2 / 38.9 / 31.1 on M5000, with no-draft unchanged
+within noise, acceptance/draft time identical, and a fixed `--layer-split
+19,23` 3-GPU smoke passing.
+
+**Model-card MTP sidecar on Maxwell/Pascal (exact, opt-in/fallback).** The
+model card's optional `Qwen4-35B-A3B-MTP.strata` (375,226,368 B, SHA-256
+`a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2`, co-trained
+1-layer drafter, 256 experts) is supported by the main engine through the
+existing converter (no engine change, Q4S experts in the `.strata`):
+
+```sh
+M=/work/models/Qwen4-35B-A3B-Strata
+D=$M/main/compact
+python3 terminal/tools/qwen4_mtp_strata_rt.py \
+  --strata $M/Qwen4-35B-A3B-MTP.strata --out $D/mtp/rt
+# add to the single-card command:
+--mtp $D/mtp/rt --spec 2 \
+  --mtp-draft-vocab terminal/data/draft_vocab_en.bin --vram-reserve-mib 256
+```
+
+`strata --mtp` takes the converted `mtp/rt` directory, not the `.strata` path
+directly (`dense.bin` 69,106,688 B, `dense.txt`, `experts.txt` `format q4s`
+pointing at the sidecar).  MTP is exact on both cards: `q4_quality.py --check
+--speculative` passes all three prompts for `--spec 2/3/4/6` (tokens and logits
+byte-identical to the exact baseline).  MTP `--spec 2` (1 draft/round) is the
+only useful window; `--spec 4/6` regress because the sequential draft chain
+costs ~1.7 ms (P4000) / ~2.0 ms (M5000) per extra draft while acceptance falls.  Comparison with DFlash2
+and no draft (same deterministic 128-token runs, English subset, reserve 256):
+
+| Card | Prompt | No draft | MTP spec 2 | DFlash2 spec 6 |
+|---|---|---:|---:|---:|
+| P4000 sm_61 | `long_492` | 33.45 | 40.23 | 43.19 |
+| P4000 sm_61 | `math_odd_sum` | 32.07 | 37.33 | 44.96 |
+| P4000 sm_61 | `short_greeting` | 33.70 | 36.73 | 35.52 |
+| M5000 sm_52 | `long_492` | 28.72 | 33.44 | 35.82 |
+| M5000 sm_52 | `math_odd_sum` | 27.95 | 34.95 | 36.91 |
+| M5000 sm_52 | `short_greeting` | 28.82 | 31.90 | 30.02 |
+
+MTP spec 2 acceptance `57/70` / `56/72` / `49/78` (P4000) and `55/73` / `59/68` /
+`49/78` (M5000) on `long_492` / `math_odd_sum` / `short_greeting`; tokens/round
+`1.80`/`1.77`/`1.62` and `1.74`/`1.86`/`1.62`; draft ms/round `2.18`/`2.20`/`2.16`
+and `2.42`/`2.47`/`2.46`.  MTP uses 461 MiB VRAM (376 layer + 84.1 head) vs
+DFlash2 405 MiB, leaving 3810/4608 cache slots vs 3915/4743 at reserve 256.
+**Keep DFlash2 as the recommended opt-in on Maxwell/Pascal** (6-20% faster on
+math/long); the MTP sidecar is an exact fallback and slightly faster only on
+`short_greeting` (+3-6%).  Full tables and spec-scaling are in
+[QWEN4_35B.md section 16](docs/QWEN4_35B.md#16-maxwell--pascal-sm_52--sm_61-main-engine-smoke).
