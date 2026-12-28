@@ -12,30 +12,32 @@ Tuned for cards with no Tensor Cores and no hardware FP16 math; sm_52 uses bit-t
   <a href="#limits-and-roadmap">Limits</a>
 </p>
 
-MaxTrata is a community fork of [Strata](https://github.com/Niko1221/Strata)'s
-`strata-inkling` engine — the Inkling 2 Mini (`.strata` v1.1) shape engine —
+MaxTrata is a community fork of [Strata](https://github.com/Niko1221/Strata)
 targeting NVIDIA Maxwell 2nd-gen (`sm_52`) and Pascal (`sm_61`) hardware. It runs
 [Inkling 2 Mini](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata)
-SQ-10 `.strata` packs locally, keeps MoE experts in VRAM across one to four GPUs,
-and falls back to host memory when they do not all fit.
+SQ-10 `.strata` packs on the `strata-inkling` engine and
+[Qwen4-35B-A3B](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)
+Compact `.strata` packs on the main `strata` engine built with the `q4_lite`
+geometry. Experts stay in VRAM across one to four GPUs and fall back to host
+memory when they do not all fit.
 
 ### Supported models and GPU targets
 
 | GPU target | Status | Models |
 |---|---|---|
-| NVIDIA Maxwell 2nd-gen `sm_52` (compiled `52-real;61-real` dual-arch fatbin) | **Supported** — Linux/Windows x86-64, CUDA 12.8/12.9; tested on M5000 + M2000 | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4 smoke validated) |
+| NVIDIA Maxwell 2nd-gen `sm_52` (compiled `52-real;61-real` dual-arch fatbin) | **Supported** — Linux/Windows x86-64, CUDA 12.8/12.9; tested on M5000 + M2000 + P4000 | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4, exact validated with no-draft/MTP/DFlash2) |
 | NVIDIA Maxwell `sm_50` / `sm_53` | Not supported | — |
-| NVIDIA Pascal `sm_61` (P4000/P40/P4/GTX 10-series) | **Supported** — same dual-arch fatbin; tested on Quadro P4000 (single and mixed with sm_52 cards) | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4 smoke validated) |
+| NVIDIA Pascal `sm_61` (P4000/P40/P4/GTX 10-series) | **Supported** — same dual-arch fatbin; tested on Quadro P4000 (single and mixed with sm_52 cards) | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4, exact validated with no-draft/MTP/DFlash2) |
 | Other Strata models or backends | Not supported by MaxTrata | Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, NemoChonk, etc.; desktop app, AMD/SYCL/Metal and vision are not claimed |
 
 Only the **Inkling 2 Mini SQ-10** pack is fully benchmarked here; other Inkling
 tiers are not claimed. **Qwen4-35B-A3B** has quality-exact validation on both
 `sm_52` and `sm_61` with the main `strata` engine: the Compact `.strata` pack
 plus PLE-Q4, no-draft, the model-card MTP sidecar and DFlash2 all pass the
-fixed-prompt token+logit baseline (`docs/QWEN4_35B.md`, section 16). Balanced,
-Ultra and long context are not validated yet. MaxTrata ports the Inkling 2 Mini kernel
-families and enables the main Qwen4 `q4_lite` route, not the full Strata
-product.
+fixed-prompt token+logit baseline (`docs/QWEN4_35B.md`, section 18). Balanced,
+Ultra and long context are not validated yet. MaxTrata ports the Inkling 2 Mini
+kernel families and enables the main Qwen4 `q4_lite` and DFlash2/MTP draft
+routes on sm_52/sm_61; it is not the full Strata product.
 
 MaxTrata is independent of Strata and Basalt. It keeps Strata's MIT licence and
 gratefully builds on Strata's engine and pack format. The README layout takes
@@ -59,6 +61,11 @@ READMEs.
     paths (`ink_head_screen.cuh`).
   - **Memory formats and transport:** software E4M3 FP8 K/V (opt-in), peer
     transport, host hybrid fallback, and opt-in ep3 hotswap/placement.
+- **Runs Qwen4-35B-A3B on Maxwell/Pascal.** The main `strata` engine builds with
+  `STRATA_GEOMETRY=q4_lite` for `sm_52` and `sm_61`, using exact scalar/DP4A Q4S
+  expert kernels and FP32 fallbacks below the Tensor-Core paths. Compact
+  `.strata` + PLE-Q4 is validated quality-exact with no draft, model-card MTP
+  (`--spec 2`) and DFlash2 (`--spec 6`).
 - **Speeds up decode without Tensor Cores.** Quantized weights are decoded with
   integer/bit operations (LOP3, PRMT, SHFL lookup tables, magic-float mantissa
   injection for int8-to-float) and accumulated on the FP32 pipe; activations and
@@ -73,7 +80,10 @@ READMEs.
   compute capability, SM count, CUDA cores, clock, bandwidth, VRAM and pairwise
   P2P, then chooses single-GPU, all-GPU expert parallelism, or 2-4 stage
   layer-split. Expert placement uses VRAM capacity and lane cost; P2P is used
-  when measured faster, otherwise pinned-host transport.
+  when measured faster, otherwise pinned-host transport. CPU-assisted hybrid
+  prefill is auto-gated for weak/non-resident configurations, and the Inkling
+  serve path has async prompt/shared-prefix checkpoints and a bounded
+  cross-slot prefix cache.
 - **Works with one to four Maxwell/Pascal GPUs.** Any mix of sm_52 and sm_61
   cards is handled by the planner. 2,630-token prompt and 16K context tuning,
   opt-in hot-expert swapping, and built-in `strata tune` scenarios are included.
@@ -88,7 +98,7 @@ READMEs.
 | Inkling CUDA backend | Requires compute capability 7.0+ paths; stock source fails to build Inkling for sm_52 (36 `__hfma2` errors in an attempted 0.1.83 sm_52 build) | Adds opt-in `STRATA_INK_MAXWELL` build, FP32 fallbacks, Maxwell kernels, DSpark and screen paths |
 | Hardware math | Tensor cores, FP16/BF16, FP8/FP4 where supported | No tensor cores, no native half arithmetic; sm_52 emulates DP4A with bit tricks, sm_61 uses native `__dp4a`; uses LOP3/PRMT/SHFL, FP32 dot, shared-memory tiling |
 | Multi-GPU | Adaptive planner and full feature set on supported hardware | Hardware-adaptive 1-4 GPU planner with sm_52/sm_61 EP/layer-split, including mixed-arch EP; cost-weighted expert placement; 3-GPU hotswap opt-in |
-| Feature scope | Full Strata model catalog, app, server, vision, modern backends | Focused on the Inkling 2 Mini SQ-10 path validated here; other Strata models/backends are not claimed |
+| Feature scope | Full Strata model catalog, app, server, vision, modern backends | Inkling 2 Mini SQ-10 plus Qwen4-35B-A3B Compact on the main `q4_lite` route, validated on sm_52/sm_61; other Strata models/backends are not claimed |
 
 MaxTrata does not replace Strata. For supported modern GPUs use upstream
 Strata; use MaxTrata when you want to run the Inkling shape engine on Maxwell.
@@ -106,8 +116,8 @@ lineup:
 - Basalt's hybrid design keeps experts in system RAM and streams them; MaxTrata
   places all experts that fit in the combined VRAM of the selected Maxwell
   cards, with host spill only when they do not fit.
-- MaxTrata uses the Strata `.strata` Inkling pack path and inherits Strata's
-  serving conventions; it is not a Basalt pack reader.
+- MaxTrata uses the Strata `.strata` Inkling and Qwen4 Compact pack paths and
+  inherits Strata's serving conventions; it is not a Basalt pack reader.
 
 ### From other local engines
 
@@ -158,6 +168,48 @@ Against stock Strata defaults, MaxTrata is **2.4× / 3.1× / 3.5×** faster.
 - Longer-context measurements and per-phase profiling are kept in the
   development notes; this public tree contains the engine, tooling and tests.
 
+### Qwen4-35B-A3B Compact on P4000 + M5000 + M2000 (2026-12)
+
+**Measured on:** Z440 with CUDA 0 P4000 (`sm_61`), M5000 and M2000 (`sm_52`),
+CUDA 12.8, engine 0.1.87, Qwen4-35B-A3B Compact `.strata` + PLE-Q4. Exact
+default Q4S path, 128 greedy tokens, deterministic (`--spec 2 --suffix-draft 0
+--kv int8 --max-context 4096 --prefill 512 --expert-cache auto --kv-grow
+--ple-io direct`). All tokens and emitted-position logits match the committed
+no-draft baseline.
+
+| Card | Prompt | No draft | Model-card MTP `--spec 2` | DFlash2 `--spec 6` |
+|---|---|---:|---:|---:|
+| P4000 (`--gpu 0`) | long_492 | 33.45 | 40.23 | **43.19** |
+| P4000 | math_odd_sum | 32.07 | 37.33 | **44.96** |
+| P4000 | short_greeting | 33.70 | **36.73** | 35.52 |
+| M5000 (`--gpu 2`) | long_492 | 28.72 | 33.44 | **35.82** |
+| M5000 | math_odd_sum | 27.95 | 34.95 | **36.91** |
+| M5000 | short_greeting | 28.82 | **31.90** | 30.02 |
+
+Values are decode tok/s. DFlash2 is the faster opt-in drafter on long/math
+prompts; the model-card MTP sidecar is the exact fallback and slightly faster
+on short greetings. Exact Q4S code-mask kernels and CPU L3 prefetch later lifted
+DFlash2 to ~45.5/47.7/37.2 tok/s on P4000 and ~37.2/38.9/31.1 on M5000 in
+pre-merge comparable runs; on the post-v0.2.44 engine 0.1.96 with the exact
+one-row-per-warp HC Q8 read the latest 128-token DFlash2 spot checks are
+43.2/44.5/35.6 on P4000 and 36.2/37.6/30.3 on M5000. Prompt processing is ~154 tok/s on P4000, ~124 tok/s on M5000
+and ~126 tok/s on a 3-GPU layer split: without Tensor Cores the q4_lite prefill
+runs scalar Q4S and FP32 dense fallbacks. Balanced/Ultra, long context,
+multi-slot and vision are not validated. Details and flags:
+[AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) section 8 and
+[docs/QWEN4_35B.md](docs/QWEN4_35B.md).
+
+### Current mixed-GPU Inkling numbers
+
+With the P4000 added, mixed-arch EP changes the Inkling picture: P4000+M5000
+gives 273.0 ppts / 31.8 tok/s on a 1024-token prompt; all three cards give
+287.3 ppts / 38.1 tok/s at 2,630 tokens (replay 285.2 / 38.07). Two-card
+P4000+M5000 adaptive mixed EP gives 284.9 ppts at 7,848 tokens and 299.7 ppts /
+38.87 tok/s in the 16K window. The recorded measurements and stress cases are
+in [docs/INKLING_MAXWELL.md](docs/INKLING_MAXWELL.md) and
+[AGENTS_DEPLOY.md](AGENTS_DEPLOY.md). The table above is the original two/three
+Maxwell-card baseline.
+
 ## Releases
 
 Pushing a tag matching `v*` (for example `v0.2.0`) runs the **Maxwell release**
@@ -170,7 +222,8 @@ GitHub Actions workflow and creates a GitHub release from
 - Windows x86-64, CUDA 12.8, dual-arch `sm_52` + `sm_61`:
   `MaxTrata-<version>-windows-x86_64-sm52-sm61.zip`
 
-Each archive has a matching `.sha256` file. The workflow also uploads both
+Each archive contains `bin/strata-inkling` (Inkling 2 Mini) and `bin/strata`
+(Qwen4-35B-A3B `q4_lite`) and has a matching `.sha256` file. The workflow also uploads both
 packages as Actions artifacts. It can be run manually from the Actions tab;
 manual builds are named `<latest-changelog-version>-dev-<short-sha>`.
 
@@ -194,12 +247,15 @@ cmake -S engine -B build -G Ninja \
   -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
   -DSTRATA_ENABLE_CUDA=ON \
   -DSTRATA_INK_MAXWELL=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=52-real \
-  -DSTRATA_INK_CUDA_ARCHS=52-real \
+  -DCMAKE_CUDA_ARCHITECTURES="52-real;61-real" \
+  -DSTRATA_INK_CUDA_ARCHS="52-real;61-real" \
   -DSTRATA_BUILD_TESTS=OFF \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target strata-inkling -j"$(nproc)"
 ```
+
+Use `52-real` alone for the sm_52-only regression gate; the default Maxwell
+build is the dual-arch `52-real;61-real` fatbin.
 
 Get the Inkling 2 Mini SQ-10 pack (not bundled), then run, for example on the
 measured 3-GPU rig:
@@ -214,6 +270,29 @@ STRATA_INK_Q8ROW_F32=1 STRATA_INK_HEAD_SCREEN=1 \
 For 2 GPUs use `--gpus 0,1 --ep-split 0.28`; for 1 GPU use `--gpus 0 --draft off`.
 Omit `--ep-split` to let the hardware planner choose mode and placement from the
 cards it probes. `--gpu-probe` prints the detected GPU descriptors as JSON.
+
+For **Qwen4-35B-A3B Compact**, build the main engine with the Qwen4 geometry and
+the Maxwell/Pascal gates:
+
+```sh
+cmake -S engine -B build-q4lite -G Ninja \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_NATIVE_EXPERTS=ON \
+  -DSTRATA_BUILD_TESTS=OFF -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_EXPERIMENTAL_SM60=ON -DSTRATA_INK_MAXWELL=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="52-real;61-real" \
+  -DSTRATA_INK_CUDA_ARCHS="52-real;61-real" \
+  -DSTRATA_GEOMETRY=q4_lite
+cmake --build build-q4lite --target strata -j"$(nproc)"
+```
+
+Download the model-card files `Qwen4-35B-A3B-Compact.strata` and
+`Qwen4-35B-A3B-PLE-Q4.gguf` from
+[strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata);
+conversion, run and DFlash2/MTP commands are in
+[AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) section 8. The optional
+`Qwen4-35B-A3B-MTP.strata` and DFlash2 packs are quality-exact on P4000/M5000;
+DFlash2 is the faster opt-in draft, MTP the fallback.
 
 MaxTrata also carries the Strata Terminal/server integration and its Maxwell
 tuning scenarios:
@@ -230,10 +309,17 @@ hotswap and expected-work placement remain opt-in; explicit user flags win.
 
 Tested configuration:
 
-| Card | CUDA index on test rig | VRAM | CUDA cores | Bandwidth (reported/measured) | Compute capability |
+| Card | nvidia-smi / CUDA default index | VRAM | CUDA cores | Bandwidth (reported/measured) | Compute capability |
 |---|---:|---:|---:|---:|---:|
-| Quadro M5000 | 0 | 8 GB | 2048 | 211.5 GB/s | 5.2 |
-| Quadro M2000 | 1, 2 | 4 GB each | 768 | 105.7 GB/s | 5.2 |
+| Quadro P4000 | 0 / 0 | 8 GB | 1792 | 243.3 GB/s reported | 6.1 |
+| Quadro M5000 | 2 / 1 | 8 GB | 2048 | 211.5 GB/s | 5.2 |
+| Quadro M2000 | 1 / 2 | 4 GB | 768 | 105.7 GB/s | 5.2 |
+
+CUDA's default device order and `nvidia-smi` order differ on this rig; the main
+`strata` `--gpu` path uses PCI order (P4000, M2000, M5000) while CUDA's default
+enumeration is P4000, M5000, M2000. Confirm names with
+`nvidia-smi --query-gpu=index,name --format=csv` or `--gpu-probe` before
+choosing a single-card index.
 
 ### All NVIDIA compute-5.2 (sm_52) GPUs
 
@@ -251,11 +337,11 @@ GM200/GM204/GM206). NVIDIA's sm_52 hardware list:
 - **vGPU / OEM boards** built on the same GM200/GM204/GM206 chips, such as
   GRID M60-1Q/4A/8Q and GRID M6-8Q
 
-**Physically tested here:** Quadro M5000 (8 GB) and Quadro M2000 (4 GB).
-Other sm_52 cards use the same build and adaptive planner, but are not
-individually validated; they still need enough combined VRAM/system RAM for
-the model and K/V cache. Run `--gpu-probe` to confirm your card reports
-compute capability 5.2.
+**Physically tested here:** Quadro P4000 (8 GB, `sm_61`), Quadro M5000 (8 GB)
+and Quadro M2000 (4 GB). Other sm_52/sm_61 cards use the same build and adaptive
+planner, but are not individually validated; they still need enough combined
+VRAM/system RAM for the model and K/V cache. Run `--gpu-probe` to confirm your
+card reports compute capability 5.2 or 6.1.
 
 **Not supported by this build:** the other Maxwell tiers — SM 5.0 (for example
 GTX 750/750 Ti, GTX 950M/960M, Quadro M1200/M520/M2000M) and SM 5.3 (Jetson
@@ -264,11 +350,12 @@ than assumed.
 
 The planner reads each card's properties at start (SM count, clock, CUDA cores,
 memory size, memory clock/bus, P2P matrix). It reports a `hardware plan:` line.
-Validated on the 1 M5000 + 2 M2000 rig with 1, 2, and 3 selected GPUs, including
-reordered GPU lists; 4-GPU EP and mixed-VRAM placement are covered by planner
-unit tests and simulated matrices, not by a physical 4-card rig here. P2P is
-used between M2000 peers when available (the M5000/M2000 pair on this rig falls
-back to pinned host transfer); the planner probes both directions.
+Validated on the P4000 + M5000 + M2000 rig (including mixed-arch EP, 1/2/3-card
+subsets and reordered lists) and earlier on 1 M5000 + 2 M2000; 4-GPU EP and
+mixed-VRAM placement are covered by planner unit tests and simulated matrices,
+not by a physical 4-card rig here. On the current rig all pairs report P2P=0
+(PHB), so peer transport falls back to pinned host memory; P2P is probed per
+pair and used when available.
 
 **Pascal `sm_61` is enabled:** the dual-arch `52-real;61-real` fatbin runs on
 sm_61 cards (validated on a Quadro P4000 alone and mixed with sm_52 cards) and
@@ -294,18 +381,26 @@ regression gate. Same-CC and mixed sm_52/sm_61 measurement details are in
   math/long prompts, MTP is exact and slightly faster only on short greetings.
   Balanced/Ultra, vision, long contexts, batched/multi-slot serving and other
   prompts/quality are not claimed.
+- Qwen4 prefill is scalar/FP32 on Maxwell/Pascal (no Tensor Cores); compact
+  decode is exact but still well below dense-GPU speeds, and 70 tok/s is not
+  reached yet.
 
 ## Limits and roadmap
 
-- **Current focus:** correctness and throughput of Inkling 2 Mini on Maxwell
-  `sm_52` and Pascal `sm_61`, especially 16K-context prefill and decode.
-- **Next model:** wider Qwen4-35B-A3B validation on `sm_52` and `sm_61` (Balanced/Ultra packs, longer context and more prompts; Compact exact baseline, MTP and DFlash2 are now validated).
-- **Future work under consideration:** reusable prefix/block K/V caching,
-  CPU-assisted hybrid prefill, bitwise FP8-to-FP32 dequantization, and wider
-  batched serving. These are not implemented yet.
+- **Current focus:** correctness and throughput of Inkling 2 Mini and
+  Qwen4-35B-A3B on Maxwell `sm_52` and Pascal `sm_61`.
+- **Next steps:** Qwen4 exact decode/prefill optimization (Q4S code-specialized
+  kernels, dense Q8/HC paths, CPU-pool overlap, and a Maxwell/Pascal tiled Q4S
+  prefill GEMM); Balanced/Ultra/long-context and multi-slot validation.
+- **Implemented for Inkling:** reusable prefix/block checkpoint cache with
+  cross-slot LRU pool and async checkpoints, CPU-assisted hybrid prefill on
+  weak/non-resident configurations, and adaptive mixed-arch multi-GPU planning.
+- **Closed experiments:** bitwise FP8-to-FP32 dequantization was exact and ~2×
+  faster in isolation but reverted because SQ-10 has no MX8 experts; weight
+  cache-policy hints and 64-token S_K prefill tiles were neutral or slower.
 - **Opt-in by design:** hardware-specific behaviour (hotswap, placement
-  overrides, FP8 K/V) remains opt-in and never changes upstream defaults outside
-  the Maxwell scope.
+  overrides, FP8 K/V, DFlash2/MTP drafting) remains opt-in and never changes
+  upstream defaults outside the Maxwell scope.
 
 ## Repository history
 
@@ -315,7 +410,10 @@ regression gate. Same-CC and mixed sm_52/sm_61 measurement details are in
 - `8b6e49e` — **MaxTrata engine**: one clean squash of the **349 commits**
   developed since that fork point, containing code, build, tests, tooling and
   licence changes (planning, docs, specs, reviews and logs excluded).
-- Later commits on this branch update this README.
+- Upstream releases merged since: Strata **v0.2.35**, **v0.2.36** and
+  **v0.2.44**; later commits add dual-arch `sm_61`, adaptive multi-GPU/CPU
+  prefill/prefix-cache work, and Qwen4-35B-A3B main-engine support with exact
+  DFlash2/MTP validation.
 
 ## Credits and licence
 

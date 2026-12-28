@@ -71,16 +71,30 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release
               cmake --build build --target strata-inkling -j"$(nproc)"
               ./build/src/inkling2/strata-inkling --version
+              cmake -S engine -B build-q4lite -G Ninja \
+                -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+                -DSTRATA_ENABLE_CUDA=ON \
+                -DSTRATA_NATIVE_EXPERTS=ON \
+                -DSTRATA_EXPERIMENTAL_SM60=ON \
+                -DSTRATA_INK_MAXWELL=ON \
+                "-DCMAKE_CUDA_ARCHITECTURES=52-real;61-real" \
+                "-DSTRATA_INK_CUDA_ARCHS=52-real;61-real" \
+                -DSTRATA_BUILD_TESTS=OFF \
+                -DSTRATA_GEOMETRY=q4_lite \
+                -DCMAKE_BUILD_TYPE=Release
+              cmake --build build-q4lite --target strata -j"$(nproc)"
+              ./build-q4lite/strata --version
               package="MaxTrata-${VERSION}-linux-x86_64-sm52-sm61"
               stage="dist/${package}"
               mkdir -p "${stage}/bin" "${stage}/notices"
               cp build/src/inkling2/strata-inkling "${stage}/bin/"
+              cp build-q4lite/strata "${stage}/bin/"
               cp README.md LICENSE CHANGELOG.md RELEASE_NOTES.md "${stage}/"
               cp -R notices/. "${stage}/notices/"
               tar -C dist -czf "dist/${package}.tar.gz" "${package}"
               (cd dist && sha256sum "${package}.tar.gz" > "${package}.tar.gz.sha256")
             '
-          sudo chown -R "$(id -u):$(id -g)" build dist
+          sudo chown -R "$(id -u):$(id -g)" build build-q4lite dist
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
@@ -133,10 +147,29 @@ jobs:
           .\build\src\inkling2\strata-inkling.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          cmake -S engine -B build-q4lite -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSTRATA_ENABLE_CUDA=ON `
+            -DSTRATA_NATIVE_EXPERTS=ON `
+            -DSTRATA_EXPERIMENTAL_SM60=ON `
+            -DSTRATA_INK_MAXWELL=ON `
+            "-DCMAKE_CUDA_ARCHITECTURES=52-real;61-real" `
+            "-DSTRATA_INK_CUDA_ARCHS=52-real;61-real" `
+            -DSTRATA_BUILD_TESTS=OFF `
+            -DSTRATA_GEOMETRY=q4_lite `
+            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH\bin\nvcc.exe" `
+            "-DCUDAToolkit_ROOT=$env:CUDA_PATH"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-q4lite --target strata --parallel $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build-q4lite\strata.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $package = "MaxTrata-$env:VERSION-windows-x86_64-sm52-sm61"
           $stage = "dist\$package"
           New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\notices" | Out-Null
           Copy-Item build\src\inkling2\strata-inkling.exe "$stage\bin\"
+          Copy-Item build-q4lite\strata.exe "$stage\bin\"
           Copy-Item README.md, LICENSE, CHANGELOG.md, RELEASE_NOTES.md "$stage\"
           Copy-Item notices\* "$stage\notices\" -Recurse
           foreach ($dll in @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')) {

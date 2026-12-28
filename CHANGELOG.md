@@ -3,6 +3,51 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- **Qwen4-35B-A3B on Maxwell/Pascal:** the main `strata` engine now builds with
+  `STRATA_GEOMETRY=q4_lite` for dual-arch `sm_52` + `sm_61` and supports the
+  Qwen4-35B-A3B Compact `.strata` pack with PLE-Q4. Exact Q4S decode/verify
+  kernels, grouped GEMV, Q4S code-mask kernels, CPU L3 prefetch and HC Q8
+  reads are included; the optional model-card MTP sidecar and DFlash2 route
+  are exact-validated on P4000 and M5000.
+- **Qwen4 release binaries:** Linux and Windows archives now contain both
+  `bin/strata-inkling` (Inkling 2 Mini) and `bin/strata` (Qwen4-35B-A3B
+  `q4_lite`).
+- **Qwen4 quality harness:** fixed prompts, logits digests and baseline checks
+  under `engine/tests/qwen4/` (`q4_quality.py`).
+- **Two-card mixed EP K/V window:** adapts the global K/V window to free VRAM,
+  with a bounded fallback when the preferred window does not fit; P4000
+  single-card CPU-prefill is kept off on fast GPUs, and sm_61 M=1 Q8_ROW GEMV
+  uses prequantized activation paths.
+
+### Changed
+
+- **Upstream base:** merged Strata `v0.2.44` / engine 0.1.96 into the Maxwell
+  fork; dual-arch `52-real;61-real` builds and the Qwen4-35B-A3B exact work
+  remain. The upstream sm_60 HFMA2 attention kernel is compiled out for
+  sm_52/sm_61.
+- **Q4S page-locked tier:** off by default on sm_52/sm_61 (its free-RAM-sized
+  tier changed the CPU/GPU miss split and broke exact repeatability);
+  `STRATA_Q4S_PCIE_TIER=1` opts in. The default Q4S decode/verify path is
+  exact; `STRATA_Q4S_Q8=1` opts into the faster lossy Q8_1 activation path.
+- **Post-merge HC Q8 read:** one row per warp for multi-token HC Q8 down reads
+  on sm_52/sm_61.
+
+### Validated
+
+- Qwen4-35B-A3B exact baselines pass byte-identically on P4000 (`p4000-sm61-exact`)
+  and M5000 (`m5000-sm52-exact`) for no-draft, DFlash2 (`--spec 6`) and MTP
+  (`--spec 2`) after the merge.
+- Qwen4 Compact + PLE-Q4 128-token greedy decode (exact, no-draft / MTP /
+  DFlash2): P4000 33.45 / 40.23 / 43.19 tok/s and M5000 28.72 / 33.44 / 35.82
+  tok/s on `long_492`; latest post-0.2.44 DFlash2 spot checks are
+  43.2 / 44.5 / 35.6 tok/s on P4000 and 36.2 / 37.6 / 30.3 on M5000.
+- Inkling 2 Mini dual-arch binary passes the Maxwell SASS audit and the P4000 +
+  M5000 bench smoke (34.4 tok/s draft off, 34.8 tok/s draft on at ctx 256).
+
 ## [0.2.4] - 2026-12-24
 
 ### Added

@@ -62,7 +62,7 @@ A `v*` tag publishes the Linux and Windows dual-arch `sm_52` + `sm_61` archives
 with SHA-256 checksums on the GitHub release page:
 
 ```sh
-VERSION=0.2.4
+VERSION=0.3.0
 BASE="https://github.com/Chazyl/MaxTrata/releases/download/v${VERSION}"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52-sm61.tar.gz"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52-sm61.tar.gz.sha256"
@@ -74,7 +74,7 @@ ENGINE="./MaxTrata-${VERSION}-linux-x86_64-sm52-sm61/bin/strata-inkling"
 Windows (`PowerShell`):
 
 ```powershell
-$VERSION = "0.2.4"
+$VERSION = "0.3.0"
 $BASE = "https://github.com/Chazyl/MaxTrata/releases/download/v$VERSION"
 Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip"
 Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip.sha256" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip.sha256"
@@ -82,11 +82,13 @@ Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip.sha256" 
 Expand-Archive "MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip"
 ```
 
-The Linux binary dynamically uses CUDA 12 runtime/cuBLAS libraries; install the
+The release archive contains both `bin/strata-inkling` (Inkling 2 Mini) and
+`bin/strata` (Qwen4-35B-A3B `q4_lite`); use `bin/strata` for section 8.
+The binaries dynamically use CUDA 12 runtime/cuBLAS libraries; install the
 CUDA 12 runtime (or run inside an `nvidia/cuda:12.8.1-*-ubuntu24.04` container)
 and a suitable driver on the host. The Windows archive includes the CUDA 12
 runtime/cuBLAS DLLs when present in the build toolkit. The Windows package is
-CI-built and has not yet been validated on physical Maxwell hardware.
+CI-built and has not yet been validated on physical Maxwell/Pascal hardware.
 
 If the release does not exist yet, download the matching artifact
 (`MaxTrata-<version>-linux-x86_64-sm52-sm61` or
@@ -136,7 +138,7 @@ export STRATA_INK_Q8ROW_F32=1       # fast Q8ROW dense decode (+~15%)
 export STRATA_INK_HEAD_SCREEN=1     # screened head path
 
 # 3 mixed cards (best measured on the Z440 rig: P4000 + M5000 + M2000)
-./MaxTrata-0.2.4-linux-x86_64-sm52-sm61/bin/strata-inkling --serve \
+./MaxTrata-0.3.0-linux-x86_64-sm52-sm61/bin/strata-inkling --serve \
   --native "$MODEL" --gpus 0,1,2 \
   --ctx 4096 --kv fp16 --draft on
 ```
@@ -250,7 +252,7 @@ this hardware.
 ## 6. Minimal smoke checks for an agent
 
 ```sh
-ENGINE=./MaxTrata-0.2.4-linux-x86_64-sm52-sm61/bin/strata-inkling
+ENGINE=./MaxTrata-0.3.0-linux-x86_64-sm52-sm61/bin/strata-inkling
 "$ENGINE" --version
 "$ENGINE" --gpu-probe
 # Start the server, wait for READY on stdout, then stop after a request:
@@ -407,7 +409,8 @@ For all three cards use `--gpu 0,1,2 --layer-split auto --serve` and send
 `--expert-profile`.
 
 Smoke results (Qwen4-35B-A3B Compact `.strata` + PLE-Q4, 2026-12-26, Z440,
-CUDA 12.8, engine 0.1.87, `--kv int8`, `--expert-cache auto`, greedy):
+CUDA 12.8, engine 0.1.87; revalidated on engine 0.1.96 after the v0.3.04
+merge, `--kv int8`, `--expert-cache auto`, greedy):
 
 | Config | Plan | Expert cache | 492-token prompt | 16-token decode |
 |---|---|---|---:|---:|
@@ -432,7 +435,7 @@ long_492 is 27.19 tok/s (was 23.04) and the 3-GPU layer split measured
 on P4000 and M5000 with the stored logits digests.  Re-run
 `engine/tests/qwen4/q4_quality.py` (fixed prompts + logits digest baseline in
 `data/q4_quality_baseline.json`) before any expert-kernel speed change; see
-docs/QWEN4_35B.md section 16.
+docs/QWEN4_35B.md section 18.
 Caveats: Compact only (Balanced/Ultra untested), no vision, no long-context
 grid; the 3-GPU split is not faster on this tiny prompt
 because the stage hand-offs use host memory (P2P is 0). On this rig the M2000
@@ -465,15 +468,18 @@ tokens) and measured 32.8 vs 33.6 tok/s because the wider windows cross the
 host hand-offs.  The remaining gap to 70 tok/s is the exact verify round cost
 (dense/attention/head plus the CPU pool misses and remaining Q4S GEMV) on the
 8 GB cards; details, hashes and blockers are in
-[QWEN4_35B.md section 16](docs/QWEN4_35B.md#16-maxwell--pascal-sm_52--sm_61-main-engine-smoke).
+[QWEN4_35B.md section 18](docs/QWEN4_35B.md#18-maxwell--pascal-sm_52--sm_61-main-engine-smoke).
 The exact Q4S kernels also dispatch per layer through a code mask (masks
 `0x92`/`0x9A` on Compact, all-code fallback) and the Q4S CPU pool uses the
 read-only next-layer L3 prefetch while keeping the DEP schedule.  Quality
-stays byte-identical on both cards; 128-token DFlash2 decode improved to
-45.5 / 47.7 / 37.2 tok/s on P4000 (`long_492` / `math_odd_sum` /
-`short_greeting`) and 37.2 / 38.9 / 31.1 on M5000, with no-draft unchanged
-within noise, acceptance/draft time identical, and a fixed `--layer-split
-19,23` 3-GPU smoke passing.
+stays byte-identical on both cards.  On the post-v0.3.04 engine (0.1.96), the
+exact multi-token HC Q8 down read uses one row per warp on `sm_52`/`sm_61`
+(`gr_down_q8_kernel<T,1>`; T=1 unchanged), adding ~1% on DFlash2; current
+128-token DFlash2 decode is 43.2 / 44.5 / 35.6 tok/s on P4000
+(`long_492` / `math_odd_sum` / `short_greeting`) and 36.2 / 37.6 / 30.3 on
+M5000, with exact checks passing for DFlash2 and MTP and a fixed
+`--layer-split 19,23` 3-GPU smoke passing.  See `docs/QWEN4_35B.md` section 18
+for the A/B table and earlier pre-merge measurements.
 
 **Model-card MTP sidecar on Maxwell/Pascal (exact, opt-in/fallback).** The
 model card's optional `Qwen4-35B-A3B-MTP.strata` (375,226,368 B, SHA-256
@@ -517,4 +523,20 @@ DFlash2 405 MiB, leaving 3810/4608 cache slots vs 3915/4743 at reserve 256.
 **Keep DFlash2 as the recommended opt-in on Maxwell/Pascal** (6-20% faster on
 math/long); the MTP sidecar is an exact fallback and slightly faster only on
 `short_greeting` (+3-6%).  Full tables and spec-scaling are in
-[QWEN4_35B.md section 16](docs/QWEN4_35B.md#16-maxwell--pascal-sm_52--sm_61-main-engine-smoke).
+[QWEN4_35B.md section 18](docs/QWEN4_35B.md#18-maxwell--pascal-sm_52--sm_61-main-engine-smoke).
+
+**v0.3.04 merge validation (engine 0.1.96, 2026-12-27).** Both `strata` and
+`strata-inkling` rebuilt for `52-real;61-real` and passed
+`tools/check_maxwell_binary.py`; the `strata` audit shows 0 forbidden SASS.
+The upstream Q4S page-locked host tier is off by default on sm_52/sm_61
+(`STRATA_Q4S_PCIE_TIER=1` opts in) because its free-RAM-sized tier changed the
+CPU/GPU miss split and broke exact repeatability.  With the default tier off,
+the P4000 (`--gpu 0`) and M5000 (`--gpu 2`) exact baselines pass all three
+prompts for no-draft, DFlash2 (`--spec 6`) and MTP (`--spec 2`) via
+`q4_quality.py --check [--speculative]`; details are in
+[QWEN4_35B.md section 18](docs/QWEN4_35B.md#v0244-merge-validation-engine-0196-2026-12-27).
+Inkling smoke on the merged tree (`strata-inkling 0.1.83`): `--gpu-probe`
+enumerates P4000/M5000/M2000; bench P4000+M5000 (`--gpus 0,2 --ep-split 0.28
+--ctx 256 --kv fp16`, `Q8ROW_F32=1 HEAD_SCREEN=1 BENCH_CAND=1`) gave 34.4 tok/s
+draft off (116.1 ppts prefill) and 34.8 tok/s draft on (136.7 ppts; DSpark
+skipped at 129 MiB free).
