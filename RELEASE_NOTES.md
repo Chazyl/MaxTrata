@@ -1,69 +1,61 @@
-# MaxTrata 0.3.0
+# MaxTrata 0.3.1
 
-MaxTrata 0.3.0 adds **Qwen4-35B-A3B** support on Maxwell `sm_52` and Pascal
-`sm_61`, merges upstream Strata `v0.2.44`, and ships both engines in the Linux
-and Windows release archives.
+MaxTrata 0.3.1 is a Qwen4-35B-A3B performance and quality-harness follow-up on
+Maxwell `sm_52` and Pascal `sm_61`, plus a clearer GPU/model guide in the
+README.
 
 ## Highlights
 
-- **Qwen4-35B-A3B Compact on Maxwell and Pascal.** The main `strata` engine is
-  now built with `STRATA_GEOMETRY=q4_lite` for dual-arch `sm_52` + `sm_61`.
-  It supports the Qwen4-35B-A3B Compact `.strata` pack with PLE-Q4, using the
-  exact Q4S decode/verify path. The optional model-card MTP sidecar and
-  DFlash2 route are exact-validated on P4000 and M5000.
-- **Both engines in every archive.** Linux and Windows packages now contain
-  `bin/strata-inkling` (Inkling 2 Mini) and `bin/strata` (Qwen4-35B-A3B
-  `q4_lite`), both built for real-only `sm_52` + `sm_61` SASS.
-- **Measured Qwen4 decode.** 128-token greedy decode, Compact + PLE-Q4
-  (no-draft / model-card MTP / DFlash2): P4000 33.45 / 40.23 / 43.19 tok/s;
-  M5000 28.72 / 33.44 / 35.82 tok/s on `long_492`. Latest post-0.2.44
-  DFlash2 spot checks are 43.2 / 44.5 / 35.6 tok/s on P4000 and
-  36.2 / 37.6 / 30.3 tok/s on M5000. Prompt processing is ~154 tok/s on
-  P4000, ~124 tok/s on M5000 and ~126 tok/s on a 3-GPU layer split.
-- **Exact Q4S quality harness.** `engine/tests/qwen4/q4_quality.py` checks
-  fixed prompts and logits digests against the committed baseline. The default
-  Q4S path is exact; `STRATA_Q4S_Q8=1` opts into the faster lossy Q8_1 path.
-  The Q4S page-locked tier is off by default on `sm_52`/`sm_61`
-  (`STRATA_Q4S_PCIE_TIER=1` opts in).
-- **Upstream and Maxwell updates.** Merged Strata `v0.2.44` / engine 0.1.96;
-  compiled out the upstream sm_60 HFMA2 attention kernel for `sm_52`/`sm_61`;
-  adapted the two-card mixed-EP global K/V window to free VRAM with a bounded
-  fallback; kept CPU prefill off on a single fast P4000; prequantized M=1
-  Q8_ROW GEMV on `sm_61`; one row per warp for multi-token HC Q8 down reads.
+- **Qwen4 exact Q4S work:** per-code Q4S scalar prefill kernel launches, cached
+  expert detection for the prefill stager, exact one-FADD Q4S code decode, a
+  4×4 DFlash2 Q4 GEMM on `sm_60`/`sm_61`, and a smaller multi-entry verify live
+  state. The default Q4S path remains exact.
+- **New Qwen4 serve baseline:** the quality harness now has a serve mode and
+  tracks the opt-in P4000 + M5000 all-resident layer split
+  (`--gpu 2,0 --layer-split 18 --serve`, DFlash2 spec 6). Measured serve
+  decode was ~47.5/49.1/51.9 tok/s on short/math/long prompts, versus
+  ~41.7/41.8/45.7 on P4000 alone. This placement changes tokens near ties, so
+  its quality is tracked separately as `p4000-m5000-ls18-exact`; check it with
+  `q4_quality.py --serve`, not the single-card baseline labels.
+- **Better GPU discovery:** README now includes a "Find your GPU" table, the
+  full NVIDIA Pascal `sm_61` GPU list, a GPU/model FAQ, and both Inkling 2 Mini
+  and Qwen4-35B-A3B capability tables.
+- **Agent docs:** updated release examples to 0.3.1 and corrected the upstream
+  merge note to `v0.2.44`.
 
 ## Platforms and downloads
 
-- **Linux x86-64:** `MaxTrata-0.3.0-linux-x86_64-sm52-sm61.tar.gz`
-- **Windows x86-64:** `MaxTrata-0.3.0-windows-x86_64-sm52-sm61.zip`
+- **Linux x86-64:** `MaxTrata-0.3.1-linux-x86_64-sm52-sm61.tar.gz`
+- **Windows x86-64:** `MaxTrata-0.3.1-windows-x86_64-sm52-sm61.zip`
 - Matching `.sha256` files are published beside each archive.
 
-Supported models today: **Inkling 2 Mini** (`SQ-10` `.strata`, fully
+Both archives contain `bin/strata-inkling` (Inkling 2 Mini) and `bin/strata`
+(Qwen4-35B-A3B `q4_lite`) for real-only dual-arch `sm_52` + `sm_61` SASS.
+Supported models remain **Inkling 2 Mini** (`SQ-10` `.strata`, fully
 benchmarked) and **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4, exact-validated
-for no-draft, MTP and DFlash2). Qwen4 Balanced/Ultra, vision, long contexts and
-batched/multi-slot serving are not validated yet. Model packs are not bundled.
+for no-draft, MTP and DFlash2). Qwen4 Balanced/Ultra, vision, long context and
+multi-slot serving are not validated. Model packs are not bundled.
 
 ## Upgrade notes
 
-- Use `bin/strata-inkling` for Inkling 2 Mini and `bin/strata` for Qwen4.
-  Existing Inkling commands remain compatible.
-- Qwen4 pack conversion, profile and run commands are in
-  [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) section 8. The Compact pack requires
-  one-time conversion from the model-card files.
-- `STRATA_INK_MAXWELL=ON` defaults to `52-real;61-real`; set both arch flags to
-  `52-real` for the strict `sm_52`-only regression gate.
-- The default Q4S activation path is exact; `STRATA_Q4S_Q8=1` is faster but
-  lossy. `STRATA_Q4S_PCIE_TIER=1` re-enables the off-by-default page-locked
-  tier. Hotswap and mixed-placement modes can change tokens near ties.
+- All commands and flags from 0.3.0 remain compatible. Use `bin/strata-inkling`
+  for Inkling 2 Mini and `bin/strata` for Qwen4.
+- The P4000 + M5000 layer-split serve configuration is opt-in; the default
+  single-card and automatic planner paths are unchanged.
+- `STRATA_Q4S_Q8=1` remains the opt-in lossy faster path; the default Q4S path
+  stays exact. Q4S page-locked tier remains off by default on `sm_52`/`sm_61`.
+- Hotswap, mixed-placement and opt-in layer-split modes can change decoded
+  tokens near ties; use explicit flags for reproducible baselines.
 
 ## Validation and limits
 
-- CI builds the Linux and Windows dual-arch packages for this tag; Windows is
-  CI-built and has not been run on physical Maxwell/Pascal hardware.
-- Physical measurements are from the Z440 P4000 + M5000 + M2000 rig. Qwen4 is
-  scalar/FP32 on Maxwell/Pascal (no Tensor Cores): compact decode is exact but
-  below modern-GPU speeds, and 70 tok/s is not reached yet.
-- Windows remains compile-verified only. Other `sm_52`/`sm_61` cards use the
-  same build and planner but are not individually validated; contexts beyond
-  documented measurements and other models/backends are not claimed.
+- CI builds the Linux and Windows dual-arch packages containing both engines;
+  Windows remains CI-built and has not been run on physical Maxwell/Pascal
+  hardware.
+- Physical measurements are from the Z440 P4000 + M5000 + M2000 rig. Other
+  `sm_52`/`sm_61` cards use the same binary but are not individually validated.
+- Qwen4 prefill on Maxwell/Pascal is scalar/FP32 (no Tensor Cores); compact
+  decode is exact but below modern-GPU speeds. Contexts beyond documented
+  measurements, other models/backends and vision are not claimed.
 
 **Full changelog:** [CHANGELOG.md](CHANGELOG.md)

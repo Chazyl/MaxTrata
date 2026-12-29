@@ -62,7 +62,7 @@ A `v*` tag publishes the Linux and Windows dual-arch `sm_52` + `sm_61` archives
 with SHA-256 checksums on the GitHub release page:
 
 ```sh
-VERSION=0.3.0
+VERSION=0.3.1
 BASE="https://github.com/Chazyl/MaxTrata/releases/download/v${VERSION}"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52-sm61.tar.gz"
 curl -fLO "${BASE}/MaxTrata-${VERSION}-linux-x86_64-sm52-sm61.tar.gz.sha256"
@@ -74,7 +74,7 @@ ENGINE="./MaxTrata-${VERSION}-linux-x86_64-sm52-sm61/bin/strata-inkling"
 Windows (`PowerShell`):
 
 ```powershell
-$VERSION = "0.3.0"
+$VERSION = "0.3.1"
 $BASE = "https://github.com/Chazyl/MaxTrata/releases/download/v$VERSION"
 Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip"
 Invoke-WebRequest "$BASE/MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip.sha256" -OutFile "MaxTrata-$VERSION-windows-x86_64-sm52-sm61.zip.sha256"
@@ -138,7 +138,7 @@ export STRATA_INK_Q8ROW_F32=1       # fast Q8ROW dense decode (+~15%)
 export STRATA_INK_HEAD_SCREEN=1     # screened head path
 
 # 3 mixed cards (best measured on the Z440 rig: P4000 + M5000 + M2000)
-./MaxTrata-0.3.0-linux-x86_64-sm52-sm61/bin/strata-inkling --serve \
+./MaxTrata-0.3.1-linux-x86_64-sm52-sm61/bin/strata-inkling --serve \
   --native "$MODEL" --gpus 0,1,2 \
   --ctx 4096 --kv fp16 --draft on
 ```
@@ -252,7 +252,7 @@ this hardware.
 ## 6. Minimal smoke checks for an agent
 
 ```sh
-ENGINE=./MaxTrata-0.3.0-linux-x86_64-sm52-sm61/bin/strata-inkling
+ENGINE=./MaxTrata-0.3.1-linux-x86_64-sm52-sm61/bin/strata-inkling
 "$ENGINE" --version
 "$ENGINE" --gpu-probe
 # Start the server, wait for READY on stdout, then stop after a request:
@@ -408,8 +408,18 @@ For all three cards use `--gpu 0,1,2 --layer-split auto --serve` and send
 `GEN <max_new> <ids>` on stdin. `--layer-split` requires `--serve` and an
 `--expert-profile`.
 
+For the opt-in two-card P4000+M5000 all-resident split use
+`--gpu 2,0 --layer-split 18 --serve` (M5000 first, P4000 last) with the
+DFlash2 flags below; K=18 keeps all experts resident.  It measured
+~47.5/49.1/51.9 tok/s (128-token serve decode, short/math/long) vs
+~41.7/41.8/45.7 on P4000 alone.  Its quality baseline is the separate serve
+entry `p4000-m5000-ls18-exact` in `data/q4_quality_baseline.json`; serve output
+is not byte-identical to the single-card generate baselines (`long_492`
+diverges at token 55 from P4000), so check it with `q4_quality.py --serve`
+rather than the single-card labels.
+
 Smoke results (Qwen4-35B-A3B Compact `.strata` + PLE-Q4, 2026-12-26, Z440,
-CUDA 12.8, engine 0.1.87; revalidated on engine 0.1.96 after the v0.3.04
+CUDA 12.8, engine 0.1.87; revalidated on engine 0.1.96 after the v0.2.44
 merge, `--kv int8`, `--expert-cache auto`, greedy):
 
 | Config | Plan | Expert cache | 492-token prompt | 16-token decode |
@@ -472,7 +482,7 @@ host hand-offs.  The remaining gap to 70 tok/s is the exact verify round cost
 The exact Q4S kernels also dispatch per layer through a code mask (masks
 `0x92`/`0x9A` on Compact, all-code fallback) and the Q4S CPU pool uses the
 read-only next-layer L3 prefetch while keeping the DEP schedule.  Quality
-stays byte-identical on both cards.  On the post-v0.3.04 engine (0.1.96), the
+stays byte-identical on both cards.  On the post-v0.2.44 engine (0.1.96), the
 exact multi-token HC Q8 down read uses one row per warp on `sm_52`/`sm_61`
 (`gr_down_q8_kernel<T,1>`; T=1 unchanged), adding ~1% on DFlash2; current
 128-token DFlash2 decode is 43.2 / 44.5 / 35.6 tok/s on P4000
@@ -525,7 +535,7 @@ math/long); the MTP sidecar is an exact fallback and slightly faster only on
 `short_greeting` (+3-6%).  Full tables and spec-scaling are in
 [QWEN4_35B.md section 18](docs/QWEN4_35B.md#18-maxwell--pascal-sm_52--sm_61-main-engine-smoke).
 
-**v0.3.04 merge validation (engine 0.1.96, 2026-12-27).** Both `strata` and
+**v0.2.44 merge validation (engine 0.1.96, 2026-12-27).** Both `strata` and
 `strata-inkling` rebuilt for `52-real;61-real` and passed
 `tools/check_maxwell_binary.py`; the `strata` audit shows 0 forbidden SASS.
 The upstream Q4S page-locked host tier is off by default on sm_52/sm_61

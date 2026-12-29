@@ -1418,6 +1418,7 @@ k_q4s_copy_u32(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, int
 // If by_code == false: builds a single unified tile list (tile_n = 16) in slot 0.
 // If by_code == true: builds per-code compacted tile lists for c in 1..8 (tile_n = 32 for TC codes {1,3..8},
 // tile_n = 16 for code 2 S2_K) at offsets c * tile_stride, with counts in code_ntiles[c].
+// If by_code == 4: same per-code lists, tile_n = 16 for every code (scalar prefill path).
 // Also populates ent_grp[e] = g when ent_grp != nullptr.
 __global__ void __launch_bounds__(256)
 k_q4s_build_tiles(const unsigned long long* __restrict__ grp_ptr,
@@ -1465,7 +1466,9 @@ k_q4s_build_tiles(const unsigned long long* __restrict__ grp_ptr,
                 const Q4sBlobHeader* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
                 const int c = (is_dn ? static_cast<int>(hdr->dn_code) : static_cast<int>(hdr->gu_code)) & 15;
                 if (c < 1 || c > 8) continue;
-                const int tn = (by_code == 3) ? 192 : ((by_code == 1 && c == 2) ? kScalarTileN : tc_tile_n);
+                const int tn = (by_code == 4) ? kScalarTileN
+                                              : ((by_code == 3) ? 192
+                                                                : ((by_code == 1 && c == 2) ? kScalarTileN : tc_tile_n));
                 const int cnt = s1 - s0;
                 const int ntg = (cnt + tn - 1) / tn;
                 const int base = c * tile_stride;
@@ -1630,6 +1633,102 @@ k_q4s_scalar_tile(const unsigned long long* __restrict__ grp_ptr,
         }
     }
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+// Per-code Q4S scalar tile kernel. The tile list is compacted by code, so every group in the grid has
+// code C. unpack8_public<C>/decode_q8_f32_c<C> produce the same per-lane weights, dot8_fma order,
+// fmaf accumulation and warp_sum as k_q4s_scalar_tile, keeping results bit-exact.
+template <bool DN, int C>
+__global__ void __launch_bounds__(128)
+k_q4s_scalar_tile_c(const unsigned long long* __restrict__ grp_ptr,
+                    const int32_t* __restrict__ grp_start,
+                    const int32_t* __restrict__ tile_g,
+                    const int32_t* __restrict__ tile_j,
+                    const int32_t* __restrict__ ntiles_ptr,
+                    const int32_t* __restrict__ ent_dst,
+                    const int32_t* __restrict__ ent_tok,
+                    const float* __restrict__ act_in,
+                    float* __restrict__ out,
+                    int rows,
+                    int K,
+                    const uint32_t* __restrict__ e8p,
+                    const uint32_t* __restrict__ trit) {
+    __shared__ __align__(16) uint32_t s_tab[512];
+    __shared__ float s_acc[4][kScalarTileN][33];
+    __shared__ int32_t s_idx[kScalarTileN];
+    __shared__ int32_t s_dst[kScalarTileN];
+
+    const int tile = static_cast<int>(blockIdx.y);
+    if (tile >= ntiles_ptr[0]) return;
+    const int g = tile_g[tile];
+    const int jt = tile_j[tile];
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    if (!blob) return;
+
+    const int s0 = grp_start[g];
+    const int s1 = grp_start[g + 1];
+    const int first = s0 + jt * kScalarTileN;
+    const int cnt = min(kScalarTileN, s1 - first);
+    if (cnt <= 0) return;
+
+    const Q4sBlobHeader* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
+    constexpr int code = C;
+    const int sbb = sb_bytes(code);
+    if (sbb == 0) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+
+    if (tid < cnt) {
+        const int e = first + tid;
+        s_idx[tid] = DN ? e : ent_tok[e];
+        s_dst[tid] = DN ? (ent_dst ? ent_dst[e] : e) : e;
+    }
+    if (code == 7) {
+        for (int i = tid; i < 512; i += 128) s_tab[i] = e8p[i];
+    } else if (code == 1) {
+        for (int i = tid; i < 512; i += 128) s_tab[i] = trit[i];
+    }
+    for (int t = 0; t < cnt; ++t) {
+        s_acc[warp][t][lane] = 0.0f;
+    }
+    __syncthreads();
+
+    if (row < rows) {
+        const uint8_t* body = blob + kQ4sHeaderBytes;
+        const uint8_t* wbase = body + (DN ? hdr->dn_off : hdr->gu_off);
+        const int nsb = K >> 8;
+        const int g_sub = lane >> 3;
+        const int idx0 = lane * 8;
+        const uint8_t* rowp = wbase + static_cast<size_t>(row) * static_cast<size_t>(nsb) * static_cast<size_t>(sbb);
+
+#pragma unroll 1
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = rowp + static_cast<size_t>(sb) * static_cast<size_t>(sbb);
+            const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16_u(blk))));
+            const float eff = D * div255(blk[2 + g_sub]);
+            uint32_t w0, w1;
+            unpack8_public<C>(blk, lane, s_tab, w0, w1);
+            float q0, q1, q2, q3, q4, q5, q6, q7;
+            decode_q8_f32_c<C>(w0, w1, q0, q1, q2, q3, q4, q5, q6, q7);
+            const int xoff = sb * 256 + idx0;
+            for (int t = 0; t < cnt; ++t) {
+                const float* xptr = act_in + static_cast<size_t>(s_idx[t]) * static_cast<size_t>(K) + xoff;
+                const float s = dot8_fma(q0, q1, q2, q3, q4, q5, q6, q7, xptr);
+                s_acc[warp][t][lane] = fmaf(eff, s, s_acc[warp][t][lane]);
+            }
+        }
+        for (int t = 0; t < cnt; ++t) {
+            const float v = warp_sum(s_acc[warp][t][lane]);
+            if (lane == 0) {
+                out[static_cast<size_t>(s_dst[t]) * static_cast<size_t>(rows) + row] = v;
+            }
+        }
+    }
+}
+#endif  // !STRATA_USE_HIP && !__HIPCC__
 
 // -----------------------------------------------------------------------------
 // CUDA sm_70+ Exact-Integer FP16 Tensor-Core Prefill Kernels (hi + lo split)
@@ -3363,6 +3462,19 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
 
     // ---------------- Stage 1: Gate/Up ----------------
     if (!use_tc) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        k_q4s_build_tiles<<<1, 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/4,
+            max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, w.ent_grp);
+        const dim3 grid((2 * n_ff + 3) / 4, max_tiles_s);
+#define Q4S_SCALAR_GU(CC) \
+        if (gm & (1u << CC)) k_q4s_scalar_tile_c<false, CC><<<grid, 128, 0, s>>>( \
+            grp_ptr, grp_start, w.tile_g + CC * max_tiles_s, w.tile_j + CC * max_tiles_s, w.code_ntiles + CC, \
+            ent_dst, ent_tok, xr_f32, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
+        Q4S_SCALAR_GU(1) Q4S_SCALAR_GU(2) Q4S_SCALAR_GU(3) Q4S_SCALAR_GU(4)
+        Q4S_SCALAR_GU(5) Q4S_SCALAR_GU(6) Q4S_SCALAR_GU(7) Q4S_SCALAR_GU(8)
+#undef Q4S_SCALAR_GU
+#else
         k_q4s_build_tiles<<<1, 256, 0, s>>>(
             grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/0,
             max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, w.ent_grp);
@@ -3370,6 +3482,7 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
         k_q4s_scalar_tile<false><<<grid, 128, 0, s>>>(
             grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles,
             ent_dst, ent_tok, xr_f32, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
+#endif
     } else {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         if (use_hmma_4p8c) {
@@ -3479,10 +3592,24 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
 
     // ---------------- Stage 3: Down ----------------
     if (!use_tc) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        k_q4s_build_tiles<<<1, 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/1, /*by_code=*/4,
+            max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, nullptr);
+        const dim3 grid((n_embd + 3) / 4, max_tiles_s);
+#define Q4S_SCALAR_DN(CC) \
+        if (dm & (1u << CC)) k_q4s_scalar_tile_c<true, CC><<<grid, 128, 0, s>>>( \
+            grp_ptr, grp_start, w.tile_g + CC * max_tiles_s, w.tile_j + CC * max_tiles_s, w.code_ntiles + CC, \
+            ent_dst, ent_tok, act_scratch, out_f32, n_embd, n_ff, e8p, trit);
+        Q4S_SCALAR_DN(1) Q4S_SCALAR_DN(2) Q4S_SCALAR_DN(3) Q4S_SCALAR_DN(4)
+        Q4S_SCALAR_DN(5) Q4S_SCALAR_DN(6) Q4S_SCALAR_DN(7) Q4S_SCALAR_DN(8)
+#undef Q4S_SCALAR_DN
+#else
         const dim3 grid((n_embd + 3) / 4, max_tiles_s);
         k_q4s_scalar_tile<true><<<grid, 128, 0, s>>>(
             grp_ptr, grp_start, w.tile_g, w.tile_j, w.code_ntiles,
             ent_dst, ent_tok, act_scratch, out_f32, n_embd, n_ff, e8p, trit);
+#endif
     } else {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         if (use_hmma_4p8c) {

@@ -26,11 +26,13 @@ import argparse
 import hashlib
 import json
 import os
+import queue
 import re
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -173,7 +175,7 @@ def run_prompt(args, prompt, env_extra):
             raise SystemExit(f"--env wants KEY=VALUE, got {item!r}")
         env[k] = v
 
-    cmd = [
+    base_cmd = [
         str(args.exe), "--pack", str(args.pack),
         "--native", str(args.native),
         "--native-dense-gguf", str(args.native_dense_gguf or args.native),
@@ -189,19 +191,96 @@ def run_prompt(args, prompt, env_extra):
         "--spec", "2",
         "--suffix-draft", "0",
         "--deterministic",
-        "--tokens-file", str(tokens_file),
-        "--max-new", str(max_new),
-        *args.engine_arg,
     ]
     t0 = time.time()
-    with open(out, "wb") as fo, open(log, "wb") as fe:
-        proc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe, timeout=args.timeout)
-    elapsed = time.time() - t0
-    stdout = out.read_text(encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
+    decode_tps = prefill_tps = None
+    if args.serve:
+        cmd = base_cmd + ["--serve", "--eos-ids", "999999999", *args.engine_arg]
+        with open(out, "w", encoding="utf-8") as fo, open(log, "wb") as fe:
+            proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=fe,
+                                    text=True, bufsize=1)
+            lines = queue.Queue()
+
+            def pump():
+                for line in proc.stdout:
+                    lines.put(line.rstrip("\n"))
+                lines.put(None)
+
+            threading.Thread(target=pump, daemon=True).start()
+            deadline = time.time() + args.timeout
+            ready = False
+            tokens = []
+            done = None
+            while time.time() < deadline:
+                try:
+                    line = lines.get(timeout=min(0.5, max(0.05, deadline - time.time())))
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if line is None:
+                    break
+                fo.write(line + "\n")
+                fo.flush()
+                if line.startswith("READY"):
+                    ready = True
+                    break
+                if line.startswith("ERR"):
+                    raise SystemExit(f"{pid}: engine: {line}")
+            if ready:
+                proc.stdin.write(f"GEN {max_new} {','.join(str(x) for x in ids)}\n")
+                proc.stdin.flush()
+                while time.time() < deadline:
+                    try:
+                        line = lines.get(timeout=min(0.5, max(0.05, deadline - time.time())))
+                    except queue.Empty:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    if line is None:
+                        break
+                    fo.write(line + "\n")
+                    fo.flush()
+                    if line.startswith("T "):
+                        tokens.append(int(line.split()[1]))
+                    elif line.startswith("ERR"):
+                        raise SystemExit(f"{pid}: engine: {line}")
+                    elif line.startswith("DONE"):
+                        done = line.split()
+                        break
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                rc = proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait()
+        elapsed = time.time() - t0
         tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
-        raise SystemExit(f"{pid}: engine exited {proc.returncode}\n" + "\n".join(tail))
-    tokens = parse_tokens(stdout)
+        if rc != 0:
+            raise SystemExit(f"{pid}: engine exited {rc}\n" + "\n".join(tail))
+        if not ready:
+            raise SystemExit(f"{pid}: engine did not become READY\n" + "\n".join(tail))
+        if done is None or len(done) < 5:
+            raise SystemExit(f"{pid}: serve request did not finish\n" + "\n".join(tail))
+        produced, prompt_tokens, prompt_ms, decode_ms = int(done[1]), int(done[2]), float(done[3]), float(done[4])
+        if produced != len(tokens) or len(tokens) != max_new:
+            raise SystemExit(f"{pid}: expected {max_new} output tokens, got {len(tokens)} (DONE {produced})")
+        decode_tps = 1000.0 * len(tokens) / decode_ms if decode_ms > 0 else None
+        prefill_tps = 1000.0 * prompt_tokens / prompt_ms if prompt_ms > 0 else None
+        stdout = out.read_text(encoding="utf-8", errors="replace")
+    else:
+        cmd = base_cmd + ["--tokens-file", str(tokens_file), "--max-new", str(max_new), *args.engine_arg]
+        with open(out, "wb") as fo, open(log, "wb") as fe:
+            proc = subprocess.run(cmd, env=env, stdout=fo, stderr=fe, timeout=args.timeout)
+        elapsed = time.time() - t0
+        stdout = out.read_text(encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+            raise SystemExit(f"{pid}: engine exited {proc.returncode}\n" + "\n".join(tail))
+        tokens = parse_tokens(stdout)
     if not dump.is_file() or dump.stat().st_size == 0:
         raise SystemExit(f"{pid}: STRATA_LOGITS_DUMP is missing or empty ({dump})")
     records, logits_sha = read_records(dump)
@@ -221,9 +300,12 @@ def run_prompt(args, prompt, env_extra):
     if len(tokens) != max_new:
         raise SystemExit(f"{pid}: expected {max_new} output tokens, got {len(tokens)}")
     stderr_txt = log.read_text(encoding="utf-8", errors="replace")
-    summary_txt = stdout + "\n" + stderr_txt
-    dm = DECODE_RE.search(summary_txt)
-    pm = PREFILL_RE.search(summary_txt)
+    if not args.serve:
+        summary_txt = stdout + "\n" + stderr_txt
+        dm = DECODE_RE.search(summary_txt)
+        pm = PREFILL_RE.search(summary_txt)
+        decode_tps = float(dm.group(3)) if dm else None
+        prefill_tps = float(pm.group(3)) if pm else None
     result = {
         "id": pid,
         "prompt_tokens": len(ids),
@@ -236,8 +318,8 @@ def run_prompt(args, prompt, env_extra):
         "logits_sha256": logits_sha,
         "top1_ids": top1,
         "final_top5": top5[-1] if top5 else [],
-        "decode_tok_s": float(dm.group(3)) if dm else None,
-        "prefill_tok_s": float(pm.group(3)) if pm else None,
+        "decode_tok_s": decode_tps,
+        "prefill_tok_s": prefill_tps,
         "elapsed_s": round(elapsed, 2),
         "fast": bool(args.fast),
     }
@@ -268,9 +350,12 @@ def record_baseline(path: Path, label: str, results, args):
         "engine": str(args.exe),
         "prompts_file": str(args.prompts),
     }
-    if args.engine_arg or args.speculative:
+    if args.engine_arg or args.speculative or args.serve:
         bl["conditions"]["engine_args"] = list(args.engine_arg)
         bl["conditions"]["speculative"] = bool(args.speculative)
+    if args.serve:
+        bl["conditions"]["serve"] = True
+        bl["conditions"]["gpu"] = str(args.gpu)
     for r in results:
         keep = {k: r[k] for k in ("prompt_tokens", "prompt_sha256", "max_new", "output_tokens", "output_sha256",
                                   "logits_rows", "logits_sha256", "top1_ids", "final_top5")}
@@ -376,6 +461,7 @@ def main(argv=None):
     r.add_argument("--env", action="append", default=[], help="extra KEY=VALUE environment")
     r.add_argument("--engine-arg", action="append", default=[], help="extra engine argument (repeatable; e.g. --draft dflash2 flags)")
     r.add_argument("--speculative", action="store_true", help="keep the last row per emitted position when windows are wider than T=1")
+    r.add_argument("--serve", action="store_true", help="drive the engine with --serve/GEN (needed for --layer-split)")
     r.add_argument("--keep-logits", action="store_true", help="keep the raw STRATA_LOGITS_DUMP files")
     r.add_argument("--record", default=None)
     r.add_argument("--check", default=None)

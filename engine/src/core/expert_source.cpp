@@ -8267,6 +8267,40 @@ bool Q4sExpertSource::pcie_layer(int64_t layer) const {
     return tier_host_ != nullptr && layer >= 0 && (size_t) layer < tier_layer_.size() && tier_layer_[(size_t) layer] != 0;
 }
 
+double Q4sExpertSource::cached_share(int64_t samples) const {
+#if defined(__linux__)
+    if (base_ == nullptr || sec4_base_ == nullptr || samples <= 0 || n_layers_ <= 0 || n_expert_ <= 0 ||
+        n_layers_ > std::numeric_limits<int64_t>::max() / n_expert_)
+        return -1.0;
+    const int64_t total = n_layers_ * n_expert_;
+    if (body_off_.size() < (size_t) total || body_bytes_.size() < (size_t) total) return -1.0;
+    // an even spread over the (layer, expert) grid, every page of each sampled expert's body through mincore
+    const int64_t n = std::min<int64_t>(samples, total);
+    uint64_t pages = 0, resident = 0;
+    std::vector<unsigned char> vec;
+    for (int64_t s = 0; s < n; ++s) {
+        const int64_t idx = std::min<int64_t>(total - 1, (s * total) / n + (s * 7919) % std::max<int64_t>(1, total / n));
+        const int64_t layer = idx / n_expert_, expert = idx % n_expert_;
+        if (!transient(layer, expert)) continue;
+        const size_t i = (size_t) idx;
+        if (body_bytes_[i] == 0) continue;
+        if (body_off_[i] > sec4_bytes_ || body_bytes_[i] > sec4_bytes_ - body_off_[i]) return -1.0;
+        const uint8_t* p = sec4_base_ + body_off_[i];
+        static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+        const uintptr_t a = (uintptr_t) p & ~(pg - 1);
+        const size_t len = (size_t) ((uintptr_t) p + body_bytes_[i] - a), np = (len + pg - 1) / pg;
+        vec.assign(np, 0);
+        if (mincore((void*) a, len, vec.data()) != 0) return -1.0;
+        pages += np;
+        for (unsigned char v : vec) resident += v & 1;
+    }
+    return pages ? (double) resident / (double) pages : -1.0;
+#else
+    (void) samples;
+    return -1.0;   // no cheap residency query for a mapped file here: keep the SSD assumption
+#endif
+}
+
 uint64_t Q4sExpertSource::pin_tier(const std::vector<std::pair<int32_t, int32_t>>& pairs, uint64_t budget, std::string& err) {
     if (base_ == nullptr || tier_host_ != nullptr) {
         err = base_ == nullptr ? "the .strata file is not mapped" : "the tier is already built";

@@ -1,14 +1,18 @@
 <h1 align="center">MaxTrata</h1>
 
-<p align="center"><b>Strata's Inkling 2 Mini and Qwen4-35B-A3B engine for NVIDIA Maxwell 2nd-gen and Pascal GPUs (sm_52 + sm_61).</b><br>
+<p align="center"><b>Run Inkling 2 Mini and Qwen4-35B-A3B locally on NVIDIA Maxwell (sm_52) and Pascal (sm_61) GPUs.</b><br>
+For Quadro M5000, M6000, M2000, P4000, P5000, P6000, Tesla M40, P40, P4, GeForce GTX 980 Ti, GTX 1080 Ti and other supported cards.<br>
 Tuned for cards with no Tensor Cores and no hardware FP16 math; sm_52 uses bit-trick DP4A emulation and sm_61 uses native DP4A.</p>
 
 <p align="center">
+  <a href="#supported-models-and-gpu-targets">Models &amp; GPUs</a> ·
+  <a href="#find-your-gpu">Find your GPU</a> ·
   <a href="#what-maxtrata-does">What it does</a> ·
   <a href="#how-it-differs">How it differs</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#hardware-and-multi-gpu">Hardware</a> ·
+  <a href="#gpu-and-model-faq">FAQ</a> ·
   <a href="#limits-and-roadmap">Limits</a>
 </p>
 
@@ -27,7 +31,7 @@ memory when they do not all fit.
 |---|---|---|
 | NVIDIA Maxwell 2nd-gen `sm_52` (compiled `52-real;61-real` dual-arch fatbin) | **Supported** — Linux/Windows x86-64, CUDA 12.8/12.9; tested on M5000 + M2000 + P4000 | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4, exact validated with no-draft/MTP/DFlash2) |
 | NVIDIA Maxwell `sm_50` / `sm_53` | Not supported | — |
-| NVIDIA Pascal `sm_61` (P4000/P40/P4/GTX 10-series) | **Supported** — same dual-arch fatbin; tested on Quadro P4000 (single and mixed with sm_52 cards) | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4, exact validated with no-draft/MTP/DFlash2) |
+| NVIDIA Pascal `sm_61` (P4000/P5000/P6000/P2000/P1000, Tesla P40/P4, GTX 10-series) | **Supported** — same dual-arch fatbin; tested on Quadro P4000 (single and mixed with sm_52 cards) | **Inkling 2 Mini** (`SQ-10` `.strata` pack validated); **Qwen4-35B-A3B** (Compact `.strata` + PLE-Q4, exact validated with no-draft/MTP/DFlash2) |
 | Other Strata models or backends | Not supported by MaxTrata | Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, NemoChonk, etc.; desktop app, AMD/SYCL/Metal and vision are not claimed |
 
 Only the **Inkling 2 Mini SQ-10** pack is fully benchmarked here; other Inkling
@@ -38,6 +42,26 @@ fixed-prompt token+logit baseline (`docs/QWEN4_35B.md`, section 18). Balanced,
 Ultra and long context are not validated yet. MaxTrata ports the Inkling 2 Mini
 kernel families and enables the main Qwen4 `q4_lite` and DFlash2/MTP draft
 routes on sm_52/sm_61; it is not the full Strata product.
+
+### Find your GPU
+
+Use this quick lookup to see whether a specific NVIDIA card is supported. Run
+`strata-inkling --gpu-probe` (or `strata --version` plus the model's launch
+flags) to confirm the card reports compute capability **5.2** or **6.1**.
+
+| GPU model / family | Compute capability | Status | Runs |
+|---|---|---|---|
+| **Quadro M5000**, M6000, M6000 24GB, M4000, M2000 | `sm_52` (5.2) | **Supported** — M5000 and M2000 tested | Inkling 2 Mini; Qwen4-35B-A3B Compact |
+| **GeForce GTX 980 Ti**, GTX 980, GTX 970, GTX 960, GTX 950, GTX TITAN X | `sm_52` (5.2) | **Supported** — same dual-arch binary | Inkling 2 Mini; Qwen4-35B-A3B Compact |
+| **Tesla M40**, Tesla M60, Tesla M4, Tesla M6; GRID M60/M6 boards | `sm_52` (5.2) | **Supported** | Inkling 2 Mini; Qwen4-35B-A3B Compact |
+| **Quadro P4000**, P5000, P6000, P2000, P1000, P600, P620 | `sm_61` (6.1) | **Supported** — P4000 tested; others verify with `--gpu-probe` | Inkling 2 Mini; Qwen4-35B-A3B Compact |
+| **GeForce GTX 1080 Ti**, GTX 1080, GTX 1070 Ti, GTX 1070, GTX 1060, GTX 1050 Ti, GTX 1050, Titan Xp | `sm_61` (6.1) | **Supported** — same dual-arch binary | Inkling 2 Mini; Qwen4-35B-A3B Compact |
+| **Tesla P40**, Tesla P4 | `sm_61` (6.1) | **Supported** | Inkling 2 Mini; Qwen4-35B-A3B Compact |
+| GTX 750 / 750 Ti, GTX 950M / 960M, Quadro M1200 / M520 / M2000M, Jetson Nano | `sm_50` / `sm_53` | **Not supported** — first-generation Maxwell / Maxwell 1.0 tiers | — |
+| Tesla P100, Quadro GP100, other GP100 cards | `sm_60` (6.0) | **Not supported** | — |
+
+Detailed model lists are in [All NVIDIA compute-5.2 (sm_52) GPUs](#all-nvidia-compute-52-sm_52-gpus)
+and [All NVIDIA compute-6.1 (sm_61) GPUs](#all-nvidia-compute-61-sm_61-gpus).
 
 MaxTrata is independent of Strata and Basalt. It keeps Strata's MIT licence and
 gratefully builds on Strata's engine and pack format. The README layout takes
@@ -192,8 +216,13 @@ on short greetings. Exact Q4S code-mask kernels and CPU L3 prefetch later lifted
 DFlash2 to ~45.5/47.7/37.2 tok/s on P4000 and ~37.2/38.9/31.1 on M5000 in
 pre-merge comparable runs; on the post-v0.2.44 engine 0.1.96 with the exact
 one-row-per-warp HC Q8 read the latest 128-token DFlash2 spot checks are
-43.2/44.5/35.6 on P4000 and 36.2/37.6/30.3 on M5000. Prompt processing is ~154 tok/s on P4000, ~124 tok/s on M5000
-and ~126 tok/s on a 3-GPU layer split: without Tensor Cores the q4_lite prefill
+43.2/44.5/35.6 on P4000 and 36.2/37.6/30.3 on M5000. An opt-in P4000+M5000
+all-resident layer split (`--gpu 2,0 --layer-split 18 --serve`, DFlash2 spec 6)
+measured ~47.5/49.1/51.9 tok/s on short/math/long vs ~41.7/41.8/45.7 on P4000
+alone in serve mode; its quality is tracked separately as the
+`p4000-m5000-ls18-exact` serve baseline. Prompt processing is ~154 tok/s on
+P4000, ~124 tok/s on M5000 and ~126 tok/s on a 3-GPU layer split: without
+Tensor Cores the q4_lite prefill
 runs scalar Q4S and FP32 dense fallbacks. Balanced/Ultra, long context,
 multi-slot and vision are not validated. Details and flags:
 [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) section 8 and
@@ -212,7 +241,7 @@ Maxwell-card baseline.
 
 ## Releases
 
-Pushing a tag matching `v*` (for example `v0.2.0`) runs the **Maxwell release**
+Pushing a tag matching `v*` (for example `v0.3.1`) runs the **Maxwell release**
 GitHub Actions workflow and creates a GitHub release from
 [RELEASE_NOTES.md](RELEASE_NOTES.md), with the change history in
 [CHANGELOG.md](CHANGELOG.md). It builds and publishes:
@@ -348,6 +377,24 @@ GTX 750/750 Ti, GTX 950M/960M, Quadro M1200/M520/M2000M) and SM 5.3 (Jetson
 Nano). Unlisted OEM/mobile boards should be checked with `--gpu-probe` rather
 than assumed.
 
+### All NVIDIA compute-6.1 (sm_61) GPUs
+
+The same dual-arch binary runs on second-generation Pascal compute capability
+**6.1** (`sm_61`, GP104/GP106/GP107):
+
+- **GeForce desktop:** GeForce GTX 1080 Ti, GTX 1080, GTX 1070 Ti, GTX 1070,
+  GTX 1060, GTX 1050 Ti, GTX 1050, Titan Xp
+- **GeForce notebook:** GTX 1080, GTX 1070, GTX 1060 and GTX 1050 mobile
+  variants
+- **Quadro desktop:** Quadro P6000, P5000, P4000, P2000, P1000, P600, P620
+- **Tesla / data center:** Tesla P40, Tesla P4
+- **vGPU / OEM boards** built on the same GP104/GP106/GP107 chips
+
+**Physically tested here:** Quadro P4000 (8 GB, single and mixed with M5000 +
+M2000). Other `sm_61` cards use the same build and adaptive planner but are not
+individually validated. **Not supported:** GP100-based cards such as Tesla P100
+and Quadro GP100 (compute capability 6.0), plus pre-Pascal Maxwell tiers above.
+
 The planner reads each card's properties at start (SM count, clock, CUDA cores,
 memory size, memory clock/bus, P2P matrix). It reports a `hardware plan:` line.
 Validated on the P4000 + M5000 + M2000 rig (including mixed-arch EP, 1/2/3-card
@@ -377,13 +424,48 @@ regression gate. Same-CC and mixed sm_52/sm_61 measurement details are in
 - Inkling 2 Mini SQ-10 is fully measured here. Qwen4-35B-A3B Compact + PLE-Q4
   is quality-exact tested on P4000 (`sm_61`) and M5000 (`sm_52`) for no-draft,
   the model-card MTP sidecar and DFlash2 (single-card exact decode/quality,
-  with a 3-GPU layer-split smoke); DFlash2 remains the faster opt-in on
+  with an opt-in 2-GPU serve baseline and a 3-GPU layer-split smoke); DFlash2 remains the faster opt-in on
   math/long prompts, MTP is exact and slightly faster only on short greetings.
   Balanced/Ultra, vision, long contexts, batched/multi-slot serving and other
   prompts/quality are not claimed.
 - Qwen4 prefill is scalar/FP32 on Maxwell/Pascal (no Tensor Cores); compact
   decode is exact but still well below dense-GPU speeds, and 70 tok/s is not
   reached yet.
+
+## GPU and model FAQ
+
+### Can I run LLMs on a Quadro M5000 or Quadro M2000?
+Yes. Both are Maxwell `sm_52` cards and run the same dual-arch binary. A Quadro
+M5000 8 GB can run **Inkling 2 Mini SQ-10** with `--draft off` using hybrid
+host experts; two M5000/M2000-class cards run expert-parallel decode
+(~30 tok/s draft-off, ~34 tok/s draft-on on the tested M5000 + M2000 pair).
+**Qwen4-35B-A3B Compact + PLE-Q4** is also tested on the M5000. See
+[Benchmarks](#benchmarks) and [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md).
+
+### Does MaxTrata support the Quadro P4000, GTX 1080 Ti, or GTX 1060?
+Yes. These are Pascal `sm_61` / compute capability 6.1 cards and use the same
+dual-arch `sm_52` + `sm_61` release package. A single Quadro P4000 was tested
+with both Inkling 2 Mini and Qwen4-35B-A3B; mixed `sm_52` + `sm_61` expert
+parallel is also supported. Other GTX 10-series cards use the same binary but
+are not individually validated; run `--gpu-probe`.
+
+### Can I run Qwen4-35B-A3B on Maxwell or Pascal?
+Yes, the Compact `.strata` pack with PLE-Q4 runs on the main `strata` engine
+(`bin/strata`) with exact Q4S validation on P4000 (`sm_61`) and M5000 (`sm_52`)
+for no-draft, model-card MTP and DFlash2. Balanced/Ultra, vision, long context
+and multi-slot serving are not validated yet. Qwen4 requires the one-time pack
+conversion in [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) section 8.
+
+### Which NVIDIA GPUs are not supported?
+MaxTrata does not support Maxwell `sm_50` (GTX 750/750 Ti, GTX 950M/960M) or
+`sm_53` (Jetson Nano), GP100 `sm_60` cards such as the Tesla P100/Quadro GP100,
+or modern RTX 20/30/40/50 cards (use upstream [Strata](https://github.com/Niko1221/Strata)).
+AMD, Apple/Intel and other Strata backends are not part of MaxTrata.
+
+### Does MaxTrata run Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, or NemoChonk?
+No. MaxTrata supports **Inkling 2 Mini SQ-10** and **Qwen4-35B-A3B Compact**
+only; other Strata models, the desktop app, vision and other backends are not
+claimed.
 
 ## Limits and roadmap
 

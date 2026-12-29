@@ -3199,6 +3199,19 @@ bool df2_dev_is_sm120_hw(int dev) {
     });
 }
 
+bool df2_dev_is_sm60_61(int dev) {
+    static strata::core::PerDeviceFlag<> sm60_61_dev;
+    return sm60_61_dev.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return maj == 6 && (mnr == 0 || mnr == 1);
+    });
+}
+
 bool df2_sm120_gemm_opt_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_SM120_GEMM");
@@ -3519,6 +3532,9 @@ static int df2_q4_auto(int rows, int n_in) {
             // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
             return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
         }
+        // sm_60/sm_61: v43 (gemm4_rows_kernel<4,4,1>) is bitwise identical to v17; ABBA gains on P4000/M5000
+        // (short/math/long): P4000 +1.08/+0.73/+0.81%, M5000 +0.86/+0.40/+0.72%.
+        if (df2_dev_is_sm60_61(dev) && rows >= 16 && rows % 16 == 0) return 43;
     }
 #endif
     (void) rows;

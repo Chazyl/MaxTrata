@@ -1562,6 +1562,7 @@ public:
     /// A blob in the page-locked tier (pin_tier) is stable and pinned: the prompt path DMAs it straight from there and the
     /// adaptive tier's swaps copy it asynchronously; every other blob is assembled from the mapped file as before.
     bool transient(int64_t layer, int64_t expert) const override { return !pcie_pinned(layer, expert); }
+    double cached_share(int64_t samples) const override;
     bool pinned(int64_t layer, int64_t expert) const override { return pcie_pinned(layer, expert); }
     /// The page-locked tier (pin_tier): the decode misses the GPU reads over PCIe, each blob laid out as in a cache slot
     /// (256-byte header, then the body), so the grouped kernel takes its pointer like a VRAM slot's.
