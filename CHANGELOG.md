@@ -3,19 +3,33 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## [0.3.2] - 2026-12-29
+
+### Changed
+
+- **README measured Qwen4 throughput:** refreshed prompt processing to ~184
+  tok/s on P4000, ~134 tok/s on M5000 and ~128 tok/s on the 3-GPU layer split
+  (with DFlash2); refreshed DFlash2 spot checks to 43.6/44.8/36.0 tok/s on
+  P4000 and 36.1/37.7/30.3 on M5000 (long/math/short); refreshed the opt-in
+  P4000 + M5000 layer-split serve numbers to ~40.2/47.7/49.8 vs
+  ~36.5/40.7/44.6 on P4000 alone (short/math/long).
+- **Release notes correction:** removed the reverted one-FADD Q4S decode and
+  multi-entry verify live-state experiments from the 0.3.1 changelog and
+  release notes.
+
 ## [0.3.1] - 2026-12-29
 
 ### Changed
 
-- **Qwen4 exact Q4S decode/prefill work:** per-code Q4S scalar prefill kernel
-  launches, cached-expert detection for the prefill stager, exact one-FADD Q4S
-  code decode, a 4×4 DFlash2 Q4 GEMM for `sm_60`/`sm_61`, and a smaller
-  multi-entry verify live state.
+- **Qwen4 prefill and DFlash2 work:** per-code Q4S scalar prefill kernel
+  launches (+5.0% P4000 / +4.5% M5000 ABBA), cached-expert detection for the
+  prefill stager (+7.6% P4000 / +4.5% M5000 ABBA), and a 4×4 DFlash2 Q4 GEMM
+  for `sm_60`/`sm_61` (+0.7–1.1% P4000 / +0.4–0.9% M5000 ABBA). Other
+  experiments were reverted and are not part of the release.
 - **Qwen4 serve baseline:** added serve mode to the quality harness and the
   opt-in P4000 + M5000 all-resident split baseline
-  (`--gpu 2,0 --layer-split 18 --serve`, DFlash2 spec 6): ~47.5/49.1/51.9
-  tok/s on short/math/long prompts vs ~41.7/41.8/45.7 on P4000 alone. Its
-  quality is tracked separately as `p4000-m5000-ls18-exact`.
+  (`--gpu 2,0 --layer-split 18 --serve`, DFlash2 spec 6). Its quality is
+  tracked separately as `p4000-m5000-ls18-exact`.
 - **README GPU and model guide:** added a "Find your GPU" lookup, the full
   Pascal `sm_61` GPU list, a GPU/model FAQ, and clearer Inkling 2 Mini +
   Qwen4-35B-A3B capability/support wording for search and onboarding.
