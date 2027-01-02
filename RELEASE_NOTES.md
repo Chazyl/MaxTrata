@@ -1,31 +1,33 @@
-# MaxTrata 0.3.2
+# MaxTrata 0.3.3
 
-MaxTrata 0.3.2 refreshes the README with the measured Qwen4 throughput numbers
-and corrects the 0.3.1 release notes. Binaries are unchanged from 0.3.1.
+MaxTrata 0.3.3 follows up the Qwen4 exact prefill work with retained measured
+improvements on Maxwell `sm_52` and Pascal `sm_61`.
 
 ## Highlights
 
-- **Updated Qwen4 measurements in the README:**
-  - Prompt processing: ~184 tok/s on P4000, ~134 tok/s on M5000 and ~128 tok/s
-    on the 3-GPU layer split with DFlash2 (~137 no-draft).
-  - 128-token DFlash2 spot checks (long/math/short): 43.6/44.8/36.0 tok/s on
-    P4000 and 36.1/37.7/30.3 on M5000.
-  - Opt-in P4000 + M5000 layer-split serve (`--gpu 2,0 --layer-split 18
-    --serve`, DFlash2 spec 6): ~40.2/47.7/49.8 tok/s on short/math/long vs
-    ~36.5/40.7/44.6 on P4000 alone.
-- **Release-note correction:** the v0.3.1 notes incorrectly listed the exact
-  one-FADD Q4S decode and multi-entry verify live-state reduction as shipped.
-  Both experiments were below the performance gate and reverted; they are not
-  in 0.3.1 or 0.3.2.
-- **What actually shipped in 0.3.1:** per-code Q4S scalar prefill kernels,
-  cached-expert detection for the prefill stager, the 4×4 DFlash2 Q4 GEMM on
-  `sm_60`/`sm_61`, the quality-harness serve mode, and the P4000 + M5000
-  layer-split serve baseline tracking.
+- **Q4S scalar prefill tile:** 8-warp/256-thread blocks with 8 rows per block
+  and precomputed tile activation offsets in shared memory. Both changes are
+  exact. Measured prefill ABBA:
+  - 8-warp blocks: +1.9% P4000 / +8.8% M5000
+  - activation-offset precompute: +1.4% P4000 / +0.9% M5000
+  - resulting prompt processing: ~188 tok/s P4000, ~147 tok/s M5000 (README
+    also keeps the 3-GPU layer-split figure at ~129 tok/s with DFlash2)
+- **DFlash2 draft GEMM:** signed-nibble Q4 unpack without xsum DP4A chains.
+  Exact across variants 43/17/1, neutral on P4000 and mean +1.1% decode on
+  M5000. Refreshed 128-token DFlash2 spot checks (long/math/short):
+  - P4000: 42.9/44.0/35.5 tok/s
+  - M5000: 36.3/37.4/30.4 tok/s
+- **Opt-in layer split stays as documented:** P4000 + M5000 serve
+  (`--gpu 2,0 --layer-split 18 --serve`, DFlash2 spec 6) ~40.2/47.7/49.8 tok/s
+  on short/math/long vs ~36.5/40.7/44.6 on P4000 alone.
+- **README and docs:** updated with the measured numbers and current 0.3.3
+  examples. Other experiments in this pass did not clear the performance gate
+  and were reverted; they are not part of this release.
 
 ## Platforms and downloads
 
-- **Linux x86-64:** `MaxTrata-0.3.2-linux-x86_64-sm52-sm61.tar.gz`
-- **Windows x86-64:** `MaxTrata-0.3.2-windows-x86_64-sm52-sm61.zip`
+- **Linux x86-64:** `MaxTrata-0.3.3-linux-x86_64-sm52-sm61.tar.gz`
+- **Windows x86-64:** `MaxTrata-0.3.3-windows-x86_64-sm52-sm61.zip`
 - Matching `.sha256` files are published beside each archive.
 
 Both archives contain `bin/strata-inkling` (Inkling 2 Mini) and `bin/strata`

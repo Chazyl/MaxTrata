@@ -1638,8 +1638,10 @@ k_q4s_scalar_tile(const unsigned long long* __restrict__ grp_ptr,
 // Per-code Q4S scalar tile kernel. The tile list is compacted by code, so every group in the grid has
 // code C. unpack8_public<C>/decode_q8_f32_c<C> produce the same per-lane weights, dot8_fma order,
 // fmaf accumulation and warp_sum as k_q4s_scalar_tile, keeping results bit-exact.
+// 8 warps/block gives 40 resident warps vs 36 on Pascal's shared-memory/register limits
+// without extra decode work.
 template <bool DN, int C>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(256)
 k_q4s_scalar_tile_c(const unsigned long long* __restrict__ grp_ptr,
                     const int32_t* __restrict__ grp_start,
                     const int32_t* __restrict__ tile_g,
@@ -1654,8 +1656,10 @@ k_q4s_scalar_tile_c(const unsigned long long* __restrict__ grp_ptr,
                     const uint32_t* __restrict__ e8p,
                     const uint32_t* __restrict__ trit) {
     __shared__ __align__(16) uint32_t s_tab[512];
-    __shared__ float s_acc[4][kScalarTileN][33];
-    __shared__ int32_t s_idx[kScalarTileN];
+    __shared__ float s_acc[8][kScalarTileN][33];
+    // Precompute per-entry activation offsets once per tile to remove the s_idx*K multiply from
+    // the superblock loop while keeping loads based on __restrict__ act_in.
+    __shared__ size_t s_off[kScalarTileN];
     __shared__ int32_t s_dst[kScalarTileN];
 
     const int tile = static_cast<int>(blockIdx.y);
@@ -1679,17 +1683,17 @@ k_q4s_scalar_tile_c(const unsigned long long* __restrict__ grp_ptr,
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int row = static_cast<int>(blockIdx.x) * 8 + warp;
 
     if (tid < cnt) {
         const int e = first + tid;
-        s_idx[tid] = DN ? e : ent_tok[e];
+        s_off[tid] = static_cast<size_t>(DN ? e : ent_tok[e]) * static_cast<size_t>(K);
         s_dst[tid] = DN ? (ent_dst ? ent_dst[e] : e) : e;
     }
     if (code == 7) {
-        for (int i = tid; i < 512; i += 128) s_tab[i] = e8p[i];
+        for (int i = tid; i < 512; i += 256) s_tab[i] = e8p[i];
     } else if (code == 1) {
-        for (int i = tid; i < 512; i += 128) s_tab[i] = trit[i];
+        for (int i = tid; i < 512; i += 256) s_tab[i] = trit[i];
     }
     for (int t = 0; t < cnt; ++t) {
         s_acc[warp][t][lane] = 0.0f;
@@ -1715,7 +1719,7 @@ k_q4s_scalar_tile_c(const unsigned long long* __restrict__ grp_ptr,
             decode_q8_f32_c<C>(w0, w1, q0, q1, q2, q3, q4, q5, q6, q7);
             const int xoff = sb * 256 + idx0;
             for (int t = 0; t < cnt; ++t) {
-                const float* xptr = act_in + static_cast<size_t>(s_idx[t]) * static_cast<size_t>(K) + xoff;
+                const float* xptr = act_in + s_off[t] + xoff;
                 const float s = dot8_fma(q0, q1, q2, q3, q4, q5, q6, q7, xptr);
                 s_acc[warp][t][lane] = fmaf(eff, s, s_acc[warp][t][lane]);
             }
@@ -3466,9 +3470,9 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
         k_q4s_build_tiles<<<1, 256, 0, s>>>(
             grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/0, /*by_code=*/4,
             max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, w.ent_grp);
-        const dim3 grid((2 * n_ff + 3) / 4, max_tiles_s);
+        const dim3 grid((2 * n_ff + 7) / 8, max_tiles_s);
 #define Q4S_SCALAR_GU(CC) \
-        if (gm & (1u << CC)) k_q4s_scalar_tile_c<false, CC><<<grid, 128, 0, s>>>( \
+        if (gm & (1u << CC)) k_q4s_scalar_tile_c<false, CC><<<grid, 256, 0, s>>>( \
             grp_ptr, grp_start, w.tile_g + CC * max_tiles_s, w.tile_j + CC * max_tiles_s, w.code_ntiles + CC, \
             ent_dst, ent_tok, xr_f32, gu_scratch, 2 * n_ff, n_embd, e8p, trit);
         Q4S_SCALAR_GU(1) Q4S_SCALAR_GU(2) Q4S_SCALAR_GU(3) Q4S_SCALAR_GU(4)
@@ -3596,9 +3600,9 @@ void q4s_prefill_grouped(const unsigned long long* grp_ptr, const int32_t* grp_s
         k_q4s_build_tiles<<<1, 256, 0, s>>>(
             grp_ptr, grp_start, n_groups, n_entries, /*is_dn=*/1, /*by_code=*/4,
             max_tiles_s, w.tile_g, w.tile_j, w.code_ntiles, nullptr);
-        const dim3 grid((n_embd + 3) / 4, max_tiles_s);
+        const dim3 grid((n_embd + 7) / 8, max_tiles_s);
 #define Q4S_SCALAR_DN(CC) \
-        if (dm & (1u << CC)) k_q4s_scalar_tile_c<true, CC><<<grid, 128, 0, s>>>( \
+        if (dm & (1u << CC)) k_q4s_scalar_tile_c<true, CC><<<grid, 256, 0, s>>>( \
             grp_ptr, grp_start, w.tile_g + CC * max_tiles_s, w.tile_j + CC * max_tiles_s, w.code_ntiles + CC, \
             ent_dst, ent_tok, act_scratch, out_f32, n_embd, n_ff, e8p, trit);
         Q4S_SCALAR_DN(1) Q4S_SCALAR_DN(2) Q4S_SCALAR_DN(3) Q4S_SCALAR_DN(4)

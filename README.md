@@ -216,14 +216,14 @@ on short greetings. Exact Q4S code-mask kernels and CPU L3 prefetch later lifted
 DFlash2 to ~45.5/47.7/37.2 tok/s on P4000 and ~37.2/38.9/31.1 on M5000 in
 pre-merge comparable runs; on the post-v0.2.44 engine 0.1.96 with the exact
 one-row-per-warp HC Q8 read the latest 128-token DFlash2 spot checks
-(long/math/short) are 43.6/44.8/36.0 on P4000 and 36.1/37.7/30.3 on M5000.
+(long/math/short) are 42.9/44.0/35.5 on P4000 and 36.3/37.4/30.4 on M5000.
 An opt-in P4000+M5000
 all-resident layer split (`--gpu 2,0 --layer-split 18 --serve`, DFlash2 spec 6)
 measured ~40.2/47.7/49.8 tok/s on short/math/long vs ~36.5/40.7/44.6 on P4000
 alone in serve mode; its quality is tracked separately as the
-`p4000-m5000-ls18-exact` serve baseline. Prompt processing is ~184 tok/s on
-P4000, ~134 tok/s on M5000 and ~128 tok/s on a 3-GPU layer split with DFlash2
-(~137 no-draft): without Tensor Cores the q4_lite prefill
+`p4000-m5000-ls18-exact` serve baseline. Prompt processing is ~188 tok/s on
+P4000, ~147 tok/s on M5000 and ~129 tok/s on a 3-GPU layer split with DFlash2
+(~143 no-draft): without Tensor Cores the q4_lite prefill
 runs scalar Q4S and FP32 dense fallbacks. Balanced/Ultra, long context,
 multi-slot and vision are not validated. Details and flags:
 [AGENTS_DEPLOY.md](AGENTS_DEPLOY.md) section 8 and
@@ -242,7 +242,7 @@ Maxwell-card baseline.
 
 ## Releases
 
-Pushing a tag matching `v*` (for example `v0.3.2`) runs the **Maxwell release**
+Pushing a tag matching `v*` (for example `v0.3.3`) runs the **Maxwell release**
 GitHub Actions workflow and creates a GitHub release from
 [RELEASE_NOTES.md](RELEASE_NOTES.md), with the change history in
 [CHANGELOG.md](CHANGELOG.md). It builds and publishes:

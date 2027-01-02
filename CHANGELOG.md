@@ -3,6 +3,23 @@
 All notable changes to MaxTrata are recorded here. Release notes for the
 latest release are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
+## [0.3.3] - 2026-12-30
+
+### Changed
+
+- **Q4S scalar prefill tile:** 8-warp/256-thread blocks (8 rows per block) and
+  precomputed per-tile activation offsets in shared memory. Both are exact;
+  prefill ABBA was +1.9% P4000 / +8.8% M5000 for the 8-warp block and
+  +1.4% P4000 / +0.9% M5000 for the offset precompute, bringing measured prompt
+  processing to ~188 tok/s on P4000 and ~147 tok/s on M5000.
+- **DFlash2 draft GEMM:** signed-nibble Q4 unpack (`df2_s8n`) with no xsum
+  DP4A chain; exact across variants 43/17/1, neutral on P4000 and mean +1.1%
+  decode on M5000. Updated 128-token DFlash2 spot checks are 42.9/44.0/35.5
+  tok/s on P4000 and 36.3/37.4/30.4 on M5000 (long/math/short).
+- **README:** refreshed the measured Qwen4 prefill and DFlash2 numbers; other
+  experiments in this pass were below the performance gate and reverted.
+- **Docs:** refreshed deployment examples to 0.3.3.
+
 ## [0.3.2] - 2026-12-29
 
 ### Changed
